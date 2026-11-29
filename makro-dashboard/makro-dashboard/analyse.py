@@ -2143,13 +2143,25 @@ def treasury_lesen(datei, blatt: str | None = None) -> dict:
                 gewicht_bezug=gb)
 
 
-def treasury_betraege(zeilen: list[dict], quelle: str, budget_t: float, kapital: float, gewicht_bezug: str) -> tuple[list, list]:
-    """Betrag USD je Anleihe. quelle: betrag | nominal | gewicht | gleich. Übersteigt die Summe das Treasury-Budget,
-    werden alle im gleichen Verhältnis gekürzt (wie der Deckel in der Eingabe). Gibt (beträge, meldungen) zurück."""
+def treasury_betraege(zeilen: list[dict], quelle: str, budget_t: float, kapital: float, gewicht_bezug: str,
+                      betrag_clean: bool = True) -> tuple[list, list]:
+    """Betrag USD je Anleihe (inkl. Marchzins am Kauftag, Update 25/27). quelle: betrag | nominal | gewicht | gleich.
+    betrag_clean: «Betrag aus der Liste» ist ohne Marchzins (Nominal × Kurs) → Marchzins wird dazugerechnet.
+    Übersteigt die Summe das Treasury-Budget, werden alle im gleichen Verhältnis gekürzt. Gibt (beträge, meldungen) zurück."""
+    import portfolio as P
+
+    kauf = max(pd.Timestamp(C.SIMULATION_START), pd.Timestamp.today().normalize())
+
+    def _mz_auf_clean(x, clean):        # Marchzins zu einem Clean-Betrag: Nominal = Clean / Kurs
+        if not clean or x.get("faellig") is None or x.get("kupon") is None:
+            return 0.0
+        nominal = clean / ((x.get("kurs") or 100.0) / 100)
+        return P.marchzins(nominal, x["kupon"], x["faellig"], kauf)
     meld, b = [], []
     for x in zeilen:
         if quelle == "betrag":
-            b.append(x["betrag"] or 0.0)
+            v = x["betrag"] or 0.0
+            b.append(v + (_mz_auf_clean(x, v) if betrag_clean else 0.0))
         elif quelle == "nominal":      # Update 25: + Marchzins am Kauftag (Betrag = alles, was der Kauf kostet)
             import portfolio as P
 
@@ -2194,7 +2206,7 @@ def _treasury_uebernehmen():
              + (f" · {ui.de(p['budget_t'] - s, 0)} USD noch offen." if p["budget_t"] - s > 100 else "."))
 
 
-def _treasury_bereich():
+def _treasury_bereich(fred: dict | None = None):
     ss = st.session_state
     with st.expander("Treasuries aus Excel übernehmen", icon=":material/account_balance:"):
         st.caption("Liest eure Anleihen-Liste: Reiter wählbar (Standard «Portfolio»). Erkannt werden die Spalten an der Überschrift – "
@@ -2244,19 +2256,31 @@ def _treasury_bereich():
                                key=f"an_tri_kurs{sig}", disabled=not any(x["kurs"] for x in z),
                                help="Aus: Die Übernahme am Handelstag rechnet den Preis aus der Zinskurve (aktueller). Ein: Kurs aus der "
                                     "Liste wird fest eingetragen.")
-        betraege, meld = treasury_betraege(z, quelle, b["budget_t"], b["kapital"], gb or "teil")
+        clean_liste = True
+        if quelle == "betrag":
+            clean_liste = o2.radio("Betrag in der Liste ist", ["clean", "dirty"], horizontal=True, key=f"an_tri_cl{sig}",
+                                   format_func=lambda x: "ohne Marchzins (Nominal × Kurs)" if x == "clean" else "inkl. Marchzins",
+                                   help="«ohne Marchzins»: Die App rechnet den Marchzins am Kauftag dazu – der Betrag in der "
+                                        "Analyse ist immer inkl. Marchzins.") == "clean"
+        betraege, meld = treasury_betraege(z, quelle, b["budget_t"], b["kapital"], gb or "teil", clean_liste)
         for m_ in meld:
             st.info(m_, icon=":material/content_cut:")
         s = sum(betraege)
         heute = pd.Timestamp.today()
+        _tmp = pd.DataFrame([{"Betrag USD": bt, "Kupon %": x["kupon"], "Fälligkeit": x["faellig"], "Kurs %": x["kurs"]}
+                             for x, bt in zip(z, betraege)])
+        _mz_df = treas_marchzins(_tmp, fred or {}) if len(_tmp) else pd.DataFrame()
+        _mz_vor = {i: float(_mz_df.at[i, "marchzins"]) for i in _mz_df.index if pd.notna(_mz_df.at[i, "nominal"])} if len(_mz_df) else {}
         vor = pd.DataFrame([{"ISIN": x["isin"], "Bezeichnung": x["bez"] or "(automatisch)", "Kupon %": x["kupon"],
                              "Fälligkeit": x["faellig"].date(), "Restlaufzeit J.": round((x["faellig"] - heute).days / 365.25, 2),
                              "Band": baender(max(0.0, (x["faellig"] - heute).days / 365.25), x["bez"]),
-                             "Kurs %": x["kurs"], "Rendite %": x["rendite"], "Betrag USD": ui.de(bt, 0),
+                             "Kurs %": x["kurs"], "Rendite %": x["rendite"], "Betrag USD (inkl. Marchzins)": ui.de(bt, 0),
+                             "davon Marchzins": ui.de(_mz_vor.get(n_), 0) if _mz_vor.get(n_) is not None else "–",
                              "Anteil Treasuries %": round(bt / b["budget_t"] * 100, 2) if b["budget_t"] else None}
-                            for x, bt in zip(z, betraege)])
+                            for n_, (x, bt) in enumerate(zip(z, betraege))])
         ui.kopf_kpis([("Anleihen", f"{len(z)}", f"Reiter «{d['blatt']}»"),
-                      ("Summe", f"{ui.de(s, 0)} USD", f"Treasury-Budget {ui.de(b['budget_t'], 0)} USD"),
+                      ("Summe inkl. Marchzins", f"{ui.de(s, 0)} USD", f"Treasury-Budget {ui.de(b['budget_t'], 0)} USD · davon "
+                                                                       f"Marchzins {ui.de(sum(_mz_vor.values()), 0)} USD"),
                       ("Anteil am Budget", f"{ui.de(s / b['budget_t'] * 100 if b['budget_t'] else 0, 3)} %",
                        f"Treasuries {ui.de(b['pct']['treas'], 3)} % des Kapitals"),
                       ("Ø Restlaufzeit", f"{ui.de(sum(bt * (x['faellig'] - heute).days / 365.25 for x, bt in zip(z, betraege)) / s, 1) if s else '–'} J.",
@@ -2579,6 +2603,38 @@ def _tr_aenderung(key: str):
             df.at[i, "ISIN"] = s_
     ss["an_treas"] = _treas_df(df.reset_index(drop=True))
     ss["an_tr_ver"] = ss.get("an_tr_ver", 0) + 1
+
+
+def treas_marchzins(treas: pd.DataFrame, fred: dict | None, kauf: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Update 27: je Treasury-Zeile (gleicher Index) Kurs, Nominal, Clean und Marchzins am Kauftag.
+    «Betrag USD» = alles, was der Kauf kostet (Clean + Marchzins) → Nominal = Betrag / (Kurs/100 + Marchzins je 1 USD).
+    Ohne Kurs: Preis aus der FRED-Kurve (wie die Übernahme). Zeilen nur mit Laufzeitband: kein Marchzins (Par-Näherung)."""
+    import portfolio as P
+
+    kauf = kauf or max(pd.Timestamp(C.SIMULATION_START), pd.Timestamp.today().normalize())
+    try:
+        kurve = P.kurve_am(fred or {}, pd.Timestamp.today().normalize())
+    except Exception:  # noqa: BLE001
+        kurve = {}
+    zeilen = []
+    for i, r in treas.iterrows():
+        betrag = _num(r.get("Betrag USD")) or 0.0
+        kupon = _num(r.get("Kupon %"))
+        faellig = pd.to_datetime(r.get("Fälligkeit"), errors="coerce")
+        kurs = _num(r.get("Kurs %"))
+        z = dict(kurs=None, nominal=None, clean=betrag if betrag else None, marchzins=0.0 if betrag else None, kurs_quelle="")
+        if betrag > 0 and kupon is not None and pd.notna(faellig) and faellig > kauf:
+            T = (faellig - kauf).days / 365.25
+            quelle = "Liste"
+            if not kurs:
+                y = P.kurve_rendite(kurve, T) if kurve else None
+                kurs = P.preis(kupon, T, y) if y is not None else 100.0
+                quelle = "Zinskurve" if y is not None else "≈ 100 %"
+            mz1 = P.marchzins(1.0, kupon, faellig, kauf)
+            nominal = betrag / (kurs / 100 + mz1)
+            z = dict(kurs=kurs, nominal=nominal, clean=nominal * kurs / 100, marchzins=nominal * mz1, kurs_quelle=quelle)
+        zeilen.append(dict(z, _i=i))
+    return pd.DataFrame(zeilen).set_index("_i") if zeilen else pd.DataFrame(columns=["kurs", "nominal", "clean", "marchzins"])
 
 
 def _leer_treas():
@@ -3554,7 +3610,7 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
         uebernahme.bereich(ctx, fred, gespeichert)
 
     _scoring_bereich()
-    _treasury_bereich()
+    _treasury_bereich(fred)
 
     # --- Eingabe (Update 9): alles in einem Formular – getippt wird ohne Unterbruch, gerechnet erst mit «Übernehmen» ----------
     import portfolio as P2
@@ -3565,6 +3621,11 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
     lo_t, hi_t = ctx.alloc["baender"]["treasuries"]
     lo_c, hi_c = ctx.alloc["baender"]["cash"]
     b = budget(ss)
+    try:
+        _mz_b = treas_marchzins(_treas_df(ss["an_treas"]), fred) if "an_treas" in ss else pd.DataFrame()
+        _mz_budget = float(_mz_b["marchzins"].fillna(0).sum()) if len(_mz_b) else 0.0
+    except Exception:  # noqa: BLE001
+        _mz_budget = 0.0
     with st.container(border=True):
         st.markdown("**Aufteilung & Budget** · jeder Kauf verringert das verfügbare Budget seiner Anlageklasse")
 
@@ -3572,7 +3633,8 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             return f"<span style='color:{'#B93A32' if x < -0.5 else '#2F855A'}'>{ui.de(x, 0)} USD</span>"
         ui.kopf_kpis([
             ("Aktien verfügbar", _rest(b["rest_a"]), f"Budget {ui.de(b['budget_a'], 0)} · investiert {ui.de(b['inv_a'], 0)} USD"),
-            ("Treasuries verfügbar", _rest(b["rest_t"]), f"Budget {ui.de(b['budget_t'], 0)} · investiert {ui.de(b['inv_t'], 0)} USD"),
+            ("Treasuries verfügbar", _rest(b["rest_t"]), f"Budget {ui.de(b['budget_t'], 0)} · investiert {ui.de(b['inv_t'], 0)} USD"
+             + (f" (davon Marchzins {ui.de(_mz_budget, 0)})" if _mz_budget else "")),
             ("Cash (Rest)", f"{ui.de(b['frei'], 0)} USD",
              f"{ui.de(b['frei'] / b['kapital'] * 100 if b['kapital'] else 0, 3)} % · Ziel mind. {ui.de(b['cash_ziel'], 0)} USD"
              + _cash_zins_txt(b["frei"], fred, ctx)),
@@ -3656,9 +3718,26 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             with r:
                 st.markdown("**Treasuries** · Betrag je Laufzeitband – für die Übernahme ins Portfolio Kupon und Fälligkeit ergänzen "
                             "(oder oben «Treasuries aus Excel übernehmen»)")
-                st.data_editor(_treas_df(ss["an_treas"]).assign(Löschen=False), num_rows="dynamic", hide_index=True, width="stretch",
-                               key=f"an_ed_t{sfx}",
+                _t_ed = _treas_df(ss["an_treas"])
+                _mz = treas_marchzins(_t_ed, fred)
+                _t_ed = _t_ed.assign(
+                    **{"Nominal USD": [_fz(_mz.at[i, "nominal"]) if i in _mz.index and pd.notna(_mz.at[i, "nominal"]) else ""
+                                       for i in _t_ed.index],
+                       "Clean USD": [_fz(_mz.at[i, "clean"]) if i in _mz.index and pd.notna(_mz.at[i, "clean"]) else ""
+                                     for i in _t_ed.index],
+                       "Marchzins USD": [_fz(_mz.at[i, "marchzins"]) if i in _mz.index and pd.notna(_mz.at[i, "nominal"]) else
+                                         ("– (nur Band)" if _num(_t_ed.at[i, "Betrag USD"]) else "") for i in _t_ed.index]},
+                    Löschen=False)
+                st.data_editor(_t_ed, num_rows="dynamic", hide_index=True, width="stretch",
+                               key=f"an_ed_t{sfx}", disabled=["Nominal USD", "Clean USD", "Marchzins USD"],
                                column_config={
+                                   "Nominal USD": st.column_config.TextColumn(
+                                       help="Gerechnet: Betrag / (Kurs + Marchzins je 100 Nominal) – wird bei der Übernahme auf "
+                                            "100 USD abgerundet"),
+                                   "Clean USD": st.column_config.TextColumn(help="Nominal × Kurs (ohne Marchzins)"),
+                                   "Marchzins USD": st.column_config.TextColumn(
+                                       help=f"Aufgelaufener Zins am Kauftag {max(pd.Timestamp(C.SIMULATION_START), pd.Timestamp.today()):%d.%m.%Y}"
+                                            " – ist im Betrag enthalten"),
                                    "Löschen": st.column_config.CheckboxColumn("✕", help="Häkchen setzen = Zeile entfernen", width="small"),
                                    "Laufzeit": st.column_config.SelectboxColumn(options=list(PROXY),
                                                                                 help="Mit Fälligkeit: automatisch aus der Restlaufzeit"),
@@ -3672,7 +3751,11 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                                    "ISIN": st.column_config.TextColumn(help="z. B. US91282CLF67 – wird bei der Übernahme ins "
                                                                             "Portfolio mitgebucht. Eine CUSIP wird beim Übernehmen "
                                                                             "in die ISIN umgerechnet.")})
-                st.caption("Treasuries höchstens Kapital × Treasury-%. Zeile entfernen: Häkchen in der Spalte ✕.")
+                _mz_tot = float(_mz["marchzins"].fillna(0).sum()) if len(_mz) else 0.0
+                st.caption("**Betrag USD = alles, was der Kauf kostet (Clean + Marchzins)** – der Marchzins liegt damit im "
+                           f"Treasury-Budget (zusammen {ui.de(_mz_tot, 0)} USD). Nominal, Clean und Marchzins rechnet die App nach "
+                           "«Änderungen übernehmen». Treasuries höchstens Kapital × Treasury-%. Zeile entfernen: Häkchen in der "
+                           "Spalte ✕.")
             k1, k2, k3, k4 = st.columns([1.2, 1.3, 1.1, 2])
             k1.form_submit_button("Änderungen übernehmen", type="primary", icon=":material/check:", width="stretch",
                                   on_click=_form_anwenden, args=(sfx, "uebernehmen"),

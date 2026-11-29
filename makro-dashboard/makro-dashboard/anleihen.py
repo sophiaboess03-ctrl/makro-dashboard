@@ -641,7 +641,7 @@ def bereich_analyse(ctx, fred: dict):
                    "erfassten Anleihen.")
     st.caption(f"Benchmark: {bench['name']} (wählbar unter «Einstellungen»; den genauen Treasury-Index der Dozenten-App kennen wir "
                "nicht). Daten: FRED-Zinskurve DGS1MO … DGS30. Horizont 1 Monat, Zinserwartungen aus den Szenario-Parametern.")
-    A._treasury_bereich()
+    A._treasury_bereich(fred)
 
     t1, t2, t3, t4, t5 = st.tabs(["Unsere Anleihen", "Positionierung vs. Benchmark", "Stresstest", "Zins auf Cash",
                                   "Zinskurve & Ideen"])

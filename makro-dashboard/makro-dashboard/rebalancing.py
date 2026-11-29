@@ -97,7 +97,11 @@ def bestand(ctx, fred: dict, lade_kurse, datum: pd.Timestamp | None = None) -> d
                 ak.at[i, "name"] = info.get("name", "")
     tr = b[b["klasse"] == "Treasury"].copy() if len(b) else pd.DataFrame(
         columns=["ticker", "name", "kupon", "faelligkeit", "menge", "kurs", "wert", "duration", "restlaufzeit"])
-    total = float(ak["wert"].sum() + tr["wert"].sum()) + cash + stueckzins
+    # Update 27: Treasuries mit Dirty-Wert (Clean + aufgelaufener Stückzins) – so gehört der Marchzins zur Treasury-Quote
+    if len(tr):
+        tr["clean"] = tr["wert"].astype(float)
+        tr["wert"] = tr["clean"] + tr["zins"].astype(float).fillna(0.0)
+    total = float(ak["wert"].sum() + tr["wert"].sum()) + cash
     return dict(ak=ak.reset_index(drop=True), tr=tr.reset_index(drop=True), cash=cash, total=total, kupons=kupons, zins=zins,
                 stueckzins=stueckzins,
                 kapital=kapital, datum=datum, kurse=kurse, tx=tx, pos=pos)
@@ -573,16 +577,24 @@ def plan(ctx, B: dict, Z: dict, methode: str, tol: dict, opt: dict, analyse_eing
             zeilen.append(dict(klasse="Aktie", ticker=t, name=neu_info.get(t, {}).get("name", ""),
                                sektor=neu_info.get(t, {}).get("sektor", "Unbekannt"), kupon=None, faellig=None, kurs=float(kurs_ak[t]),
                                ist_menge=0.0, ist_wert=0.0, ziel_wert=float(v)))
+    import portfolio as P
+
     for _, r in tr.iterrows():
         t = r["ticker"]
+        mz1 = P.marchzins(1.0, float(r["kupon"] or 0), pd.Timestamp(r["faelligkeit"]), B["datum"]) \
+            if pd.notna(r.get("faelligkeit")) else 0.0
         zeilen.append(dict(klasse="Treasury", ticker=t, name=_txt(r.get("name")), sektor="Treasury", kupon=r["kupon"],
                            faellig=r["faelligkeit"], kurs=float(r["kurs"]), ist_menge=float(r["menge"]), ist_wert=float(r["wert"]),
-                           ziel_wert=float(ziel_tr.get(t, r["wert"])), duration=float(r["duration"] or 0)))
+                           ziel_wert=float(ziel_tr.get(t, r["wert"])), duration=float(r["duration"] or 0), mz1=mz1))
     df = pd.DataFrame(zeilen)
     if not len(df):
         return dict(trades=df, info=gruende.get("_info", []), total=total)
+    if "mz1" not in df:
+        df["mz1"] = 0.0
+    df["mz1"] = df["mz1"].fillna(0.0)
     faktor = np.where(df["klasse"] == "Treasury", 0.01, 1.0)
-    roh = df["ziel_wert"] / (df["kurs"] * faktor)
+    # Update 27: Zielwert der Treasuries ist dirty → Nominal = Ziel / (Kurs + Marchzins je 1 USD Nominal)
+    roh = df["ziel_wert"] / (df["kurs"] * faktor + df["mz1"])
     ziel_m = np.where(df["klasse"] == "Treasury", np.floor(roh / 100) * 100, np.floor(roh + 1e-9))
     # Verkäufe auf ganze Stück aufrunden nicht nötig; Kaufe abgerundet → Cash bleibt ≥ 0
     df["ziel_menge"] = np.where(df["ziel_wert"] <= 0.5, 0.0, ziel_m)
@@ -613,7 +625,7 @@ def plan(ctx, B: dict, Z: dict, methode: str, tol: dict, opt: dict, analyse_eing
             df["marchzins"] = _marchzins_trades(df, B["datum"])
             cash_nach = B["cash"] - float(df["delta_wert"].sum()) - float(df["marchzins"].sum())
         df["art"] = np.where(df["delta_menge"] > 0, "Kauf", np.where(df["delta_menge"] < 0, "Verkauf", "–"))
-    df["ziel_wert_ist"] = df["ziel_menge"] * df["kurs"] * faktor
+    df["ziel_wert_ist"] = df["ziel_menge"] * (df["kurs"] * faktor + df["mz1"])
     return dict(trades=df.reset_index(drop=True), info=gruende.get("_info", []), total=total, cash_nach=cash_nach,
                 methode=methode, tol=tol, opt=opt)
 
@@ -997,19 +1009,23 @@ def seite_rebalancing(ctx, fred: dict, lade_kurse, team: list[str] | None = None
         "Handeln": df["Handeln"], "Art": df["art"], "Klasse": df["klasse"], "Titel": df["ticker"], "Sektor": df["sektor"],
         "Ist": df["ist_menge"], "Ist %": df["ist_wert"] / total * 100, "Ziel %": df["ziel_wert_ist"] / total * 100,
         "Ziel Stück/Nominal": df["ziel_menge"], "Δ": df["delta_menge"], "Kurs (Vorschau)": df["kurs"], "Betrag USD": df["delta_wert"],
+        "Marchzins USD": df["marchzins"] if "marchzins" in df else 0.0,
         "Grund": df["grund"], "Begründung (optional)": df["begruendung"]})
     ansicht = ansicht.sort_values(["Handeln", "Klasse", "Sektor", "Titel"], ascending=[False, True, True, True])
     ver = f"{monat}|{methode}|{sq}|{tol}|{opt}|{ss.get('rb_aid', '')}"
     st.caption("Häkchen «Handeln» entfernen = Trade weglassen. «Ziel Stück/Nominal» ist änderbar (z. B. runde Zahlen). Alles "
                "andere rechnet die App. Kurse in der Vorschau = letzter Schlusskurs bzw. Modellkurs; gebucht wird zum Eröffnungskurs.")
     ed = st.data_editor(ansicht, hide_index=True, width="stretch", key=f"rb_ed_{abs(hash(ver)) % 10**8}",
-                        disabled=["Art", "Klasse", "Titel", "Sektor", "Ist", "Ist %", "Ziel %", "Δ", "Kurs (Vorschau)", "Betrag USD", "Grund"],
+                        disabled=["Art", "Klasse", "Titel", "Sektor", "Ist", "Ist %", "Ziel %", "Δ", "Kurs (Vorschau)", "Betrag USD",
+                                  "Marchzins USD", "Grund"],
                         column_config={"Ist %": st.column_config.NumberColumn(format="%.3f"), "Ziel %": st.column_config.NumberColumn(format="%.3f"),
                                        "Ist": st.column_config.NumberColumn(format="%.0f"),
                                        "Ziel Stück/Nominal": st.column_config.NumberColumn(min_value=0.0, format="%.0f"),
                                        "Δ": st.column_config.NumberColumn(format="%+.0f"),
                                        "Kurs (Vorschau)": st.column_config.NumberColumn(format="%.2f"),
-                                       "Betrag USD": st.column_config.NumberColumn(format="%+.0f"),
+                                       "Betrag USD": st.column_config.NumberColumn(format="%+.0f", help="Clean (Nominal × Kurs)"),
+                                       "Marchzins USD": st.column_config.NumberColumn(
+                                           format="%+.0f", help="Kauf: zusätzlich bezahlt, Verkauf: erhalten – geht vom bzw. ins Cash"),
                                        "Grund": st.column_config.TextColumn(width="large"),
                                        "Begründung (optional)": st.column_config.TextColumn(width="medium")},
                         height=min(38 + 35 * len(ansicht), 600))
@@ -1027,10 +1043,12 @@ def seite_rebalancing(ctx, fred: dict, lade_kurse, team: list[str] | None = None
     f = np.where(df["klasse"] == "Treasury", 0.01, 1.0)
     df["delta_menge"] = df["ziel_menge"] - df["ist_menge"]
     df["delta_wert"] = df["delta_menge"] * df["kurs"] * f
-    df["ziel_wert_ist"] = df["ziel_menge"] * df["kurs"] * f
+    mz1 = df["mz1"].fillna(0.0) if "mz1" in df else 0.0
+    df["ziel_wert_ist"] = df["ziel_menge"] * (df["kurs"] * f + mz1)
+    df["marchzins"] = _marchzins_trades(df, B["datum"])         # Update 27: auch bei von Hand geänderten Mengen
     df["art"] = np.where(df["delta_menge"] > 0, "Kauf", np.where(df["delta_menge"] < 0, "Verkauf", "–"))
     pl["trades"] = df
-    pl["cash_nach"] = B["cash"] - float(df["delta_wert"].sum())
+    pl["cash_nach"] = B["cash"] - float(df["delta_wert"].sum()) - float(df["marchzins"].sum())
     t_ = df[df["delta_menge"] != 0]
     ui.kopf_kpis([
         ("Trades", str(len(t_)), f"{int((t_['delta_menge'] < 0).sum())} Verkäufe · {int((t_['delta_menge'] > 0).sum())} Käufe"),
@@ -1146,8 +1164,9 @@ def _buchen(ctx, B, Z, monat, diag, pl, V, doku, bk, datum, kinfo):
     rows = buchungen(bk, datum, batch, ctx.person, mn, doku["begruendung"])
     pl2 = dict(pl, trades=bk.assign(kurs=bk["kurs_buchung"].fillna(bk["kurs"])))
     f = np.where(bk["klasse"] == "Treasury", 0.01, 1.0)
-    pl2["cash_nach"] = B["cash"] - float((bk["delta_menge"] * pl2["trades"]["kurs"] * f).sum())
     pl2["trades"]["delta_wert"] = pl2["trades"]["delta_menge"] * pl2["trades"]["kurs"] * f
+    mz_ = _marchzins_trades(pl2["trades"].assign(delta_menge=bk["delta_menge"]), datum)     # Update 27
+    pl2["cash_nach"] = B["cash"] - float((bk["delta_menge"] * pl2["trades"]["kurs"] * f).sum()) - float(mz_.sum())
     try:
         pdf = report(ctx, B, Z, monat, diag, pl2, V, doku, entwurf=False, kurse_info=kinfo, datum=datum).pdf()
     except Exception as e:  # noqa: BLE001
