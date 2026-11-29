@@ -191,6 +191,28 @@ def pruefe(werte: dict, ips: dict, erw: dict | None = None, bench_dur: float | N
     return out
 
 
+def sektor_vergleich_text(sp: dict, bm_w: dict | None, aktiv_bm: dict, abw_max: float, sek_index: dict, bm: dict | None,
+                          basis: str) -> str:
+    """Erklärzeile unter der Sektortabelle: Quellen, Unterschied S&P 500 (App) vs. Benchmark, IPS-Prüfung gegen die Benchmark."""
+    teile = [f"S&P 500 = Indexgewichte der App (Stichtag {pd.Timestamp(sek_index['stichtag']):%d.%m.%Y}, {sek_index['quelle']}"
+             + (f", fortgeschrieben bis {sek_index['bis']:%d.%m.}" if sek_index.get("fortgeschrieben") else "")
+             + ") – damit rechnen Ziel, «aktiv vs. S&P» und die IPS-Prüfung."]
+    if not bm_w:
+        teile.append("Keine Benchmark-Datei geladen (Analyse → Reiter «Benchmark & Active Share»).")
+        return " ".join(teile)
+    datum = bm["datum_gueltig"] if basis == "gueltig" else bm["datum_aktuell"]
+    teile.append(f"Benchmark = S&P-500-Teil der Dozenten-Benchmark, Sektorgewichte {'gültig im Benchmark' if basis == 'gueltig' else 'aktuell'} "
+                 f"({datum}, Benchmark-Datei); % des Vermögens = × {ui.de(C.BENCHMARK['aktien'], 0)} %.")
+    diff = {s: sp[s] - bm_w[s] for s in C.SEKTOREN}
+    gross = sorted(diff, key=lambda s: -abs(diff[s]))[:3]
+    teile.append("Grösste Unterschiede S&P 500 − Benchmark: " + ", ".join(f"{s} {ui.de(diff[s], 2, True)} Pp." for s in gross)
+                 + f" (Σ |Unterschied| {ui.de(sum(abs(v) for v in diff.values()), 2)} Pp.).")
+    zu = [s for s, v in aktiv_bm.items() if abs(v) > abw_max + 1e-9]
+    if zu:
+        teile.append(f"Gegen die Benchmark gemessen über der IPS-Grenze ±{ui.de(abw_max, 0)} PP: {', '.join(zu)}.")
+    return " ".join(teile)
+
+
 # ---------------------------------------------------------------------------
 # Seite
 # ---------------------------------------------------------------------------
@@ -286,14 +308,29 @@ def seite_taktik(ctx, bond: dict):
     st.markdown("#### Sektoren")
     rang = gew["sektoren"]
     sim_sek = ctx.erw_sim_sektoren.get(m_id)
-    kopf = st.columns([1.7, 0.8, 1.1, 0.9, 0.9, 2.4])
-    for col, txt_ in zip(kopf, ["Sektor", "Gewicht S&P 500 (% der Aktien, Seite Sektorallokation)", "Zielgewicht (% des Vermögens)", "% der Aktien",
-                                "aktiv vs. S&P", "Orientierung"]):
+    import sektoren as SK
+    bm = SK.benchmark_sektoren()
+    bm_ant = C.BENCHMARK["aktien"] / 100
+    bm_basis = "gueltig"
+    if bm:
+        bm_basis = st.segmented_control(
+            "Benchmark-Gewichte im Vergleich", ["gueltig", "aktuell"], default="gueltig", key=f"{prefix}bm_basis",
+            format_func=lambda b: f"gültig im Benchmark ({bm['datum_gueltig']})" if b == "gueltig" else f"aktuell ({bm['datum_aktuell']})",
+            help="«gültig» = Gewichte, gegen die die Dozenten-App laut Benchmark-Datei misst. «aktuell» = dieselben Titel mit den "
+                 "Kursen vom Datei-Stand – die beste Schätzung, falls die Dozenten-App am Monatsende neu gewichtet.") or "gueltig"
+    bm_w = bm[bm_basis] if bm else None
+    bm_d = (bm["datum_gueltig"] if bm_basis == "gueltig" else bm["datum_aktuell"])[:6] if bm else ""
+    BREITEN = [1.6, 0.75, 0.75, 0.8, 1.0, 0.75, 0.75, 0.75, 2.1]
+    kopf = st.columns(BREITEN)
+    for col, txt_ in zip(kopf, ["Sektor", f"S&P 500 (% der Aktien, Stichtag {pd.Timestamp(ctx.sek_index['stichtag']):%d.%m.})",
+                                f"Benchmark (% der Aktien, {bm_d})" if bm else "Benchmark (keine Datei)",
+                                f"Benchmark (% des Vermögens, × {ui.de(C.BENCHMARK['aktien'], 0)} %)",
+                                "Zielgewicht (% des Vermögens)", "% der Aktien", "aktiv vs. S&P", "aktiv vs. Benchmark",
+                                "Orientierung"]):
         col.markdown(f"<span class='klein'><b>{txt_}</b></span>", unsafe_allow_html=True)
     sektoren = {}
     pdf_sek = []
     regel_sek = {sek: sum(r["sektoren"].get(sek, 0) for r in aktive) for sek in C.SEKTOREN}
-    import sektoren as SK
     sa_info = SK.lade_allokation(ctx.tabellen.get("sektor_allokation"))
     sa = sa_info["sektoren"]
     sa_ziel = SK.ziele(sa, C.SP500_GEWICHT)
@@ -306,22 +343,33 @@ def seite_taktik(ctx, bond: dict):
         st.caption("Automatisch: Zielgewicht = (Indexgewicht + Abweichung laut Sektorallokation) × Aktiengewicht. "
                    + ("Noch nicht gespeichert – es gelten Georgs Startwerte. " if sa_info["quelle"] == "Georg" else "")
                    + (f"Ohne Zahl, daher vorerst Indexgewicht: {', '.join(ohne_zahl)}." if ohne_zahl else ""))
+    aktiv_bm_alle = {}
     for sek in C.SEKTOREN:
-        cols = st.columns([1.7, 0.8, 1.1, 0.9, 0.9, 2.4])
+        cols = st.columns(BREITEN)
         cols[0].markdown(f"{C.SEKTOR_DOZENT[sek]} ({C.GICS_CODE[sek]})")
         cols[1].markdown(ui.de(C.SP500_GEWICHT[sek], 3))
+        cols[2].markdown(ui.de(bm_w[sek], 3) if bm_w else "–")
+        cols[3].markdown(ui.de(bm_w[sek] * bm_ant, 3) if bm_w else "–")
         if hand:
-            sektoren[sek] = cols[2].number_input(sek, 0.0, 100.0, step=0.05, format="%.3f", key=f"{prefix}s_{sek}",
+            sektoren[sek] = cols[4].number_input(sek, 0.0, 100.0, step=0.05, format="%.3f", key=f"{prefix}s_{sek}",
                                                  label_visibility="collapsed")
         else:
             sektoren[sek] = auto[sek]
-            cols[2].markdown(f"**{ui.de(auto[sek], 3)}**")
+            cols[4].markdown(f"**{ui.de(auto[sek], 3)}**")
         anteil = sektoren[sek] / werte["aktien"] * 100 if werte["aktien"] else 0
         aktiv = anteil - C.SP500_GEWICHT[sek]
         zu_viel = abs(aktiv) > ips["sektor_abw_max"]
-        cols[3].markdown(ui.de(anteil, 3))
-        cols[4].markdown(f"<span style='color:{ui.FARBE['Rot'] if zu_viel else ui.INK if abs(aktiv) < 0.25 else ui.BLAU}; "
+        cols[5].markdown(ui.de(anteil, 3))
+        cols[6].markdown(f"<span style='color:{ui.FARBE['Rot'] if zu_viel else ui.INK if abs(aktiv) < 0.25 else ui.BLAU}; "
                          f"font-weight:600'>{ui.de(aktiv, 3, True)} PP</span>", unsafe_allow_html=True)
+        if bm_w:
+            aktiv_bm = anteil - bm_w[sek]
+            aktiv_bm_alle[sek] = aktiv_bm
+            zu_viel_bm = abs(aktiv_bm) > ips["sektor_abw_max"]
+            cols[7].markdown(f"<span style='color:{ui.FARBE['Rot'] if zu_viel_bm else ui.INK if abs(aktiv_bm) < 0.25 else ui.BLAU}; "
+                             f"font-weight:600'>{ui.de(aktiv_bm, 3, True)} PP</span>", unsafe_allow_html=True)
+        else:
+            cols[7].markdown("–")
         e_sa = sa[sek]
         teile = [f"Sektorallokation: {SK.RICHTUNG_KURZ[e_sa['richtung']]}"
                  + (f" {ui.de(e_sa['abweichung'], 3, True)} PP → {ui.de(sa_ziel[sek] * werte['aktien'] / 100, 3)} %"
@@ -336,16 +384,21 @@ def seite_taktik(ctx, bond: dict):
         if sek in (erw.get("12_unten") or []):
             teile.append("Frage 12: unten")
         o = " · ".join(teile)
-        cols[5].markdown(f"<span class='klein'>{html.escape(o)}</span>", unsafe_allow_html=True)
-        pdf_sek.append((f"{C.SEKTOR_DOZENT[sek]} ({C.GICS_CODE[sek]})", ui.de(C.SP500_GEWICHT[sek], 3), ui.de(sektoren[sek], 3),
-                        ui.de(anteil, 3), f"{ui.de(aktiv, 3, True)} PP", o))
+        cols[8].markdown(f"<span class='klein'>{html.escape(o)}</span>", unsafe_allow_html=True)
+        pdf_sek.append((f"{C.SEKTOR_DOZENT[sek]} ({C.GICS_CODE[sek]})", ui.de(C.SP500_GEWICHT[sek], 3),
+                        ui.de(bm_w[sek], 3) if bm_w else "–", ui.de(bm_w[sek] * bm_ant, 3) if bm_w else "–", ui.de(sektoren[sek], 3),
+                        ui.de(anteil, 3), f"{ui.de(aktiv, 3, True)} PP",
+                        f"{ui.de(aktiv_bm_alle[sek], 3, True)} PP" if bm_w else "–", o))
     if t and not hand and t["sektoren"] and any(abs(t["sektoren"].get(x, 0) - sektoren[x]) > 0.0005 for x in C.SEKTOREN):
         st.info("Die gespeicherte Taktik hat andere Sektorgewichte als die aktuelle Sektorallokation – «Taktik speichern», "
                 "damit sie übernommen werden.", icon=":material/sync:")
     ssum = sum(sektoren.values())
     st.markdown(f"Summe: <span style='color:{ui.FARBE['Grün'] if abs(ssum - werte['aktien']) < 0.0005 else ui.FARBE['Rot']}; "
-                f"font-weight:700'>{ui.de(ssum, 3)} %</span> (muss dem Aktiengewicht {ui.de(werte['aktien'], 3)} % entsprechen)",
+                f"font-weight:700'>{ui.de(ssum, 3)} %</span> (muss dem Aktiengewicht {ui.de(werte['aktien'], 3)} % entsprechen)"
+                + (f" · Benchmark {ui.de(sum(bm_w.values()) * bm_ant, 3)} % des Vermögens" if bm_w else ""),
                 unsafe_allow_html=True)
+    vergleich_txt = sektor_vergleich_text(C.SP500_GEWICHT, bm_w, aktiv_bm_alle, ips["sektor_abw_max"], ctx.sek_index, bm, bm_basis)
+    st.caption(vergleich_txt)
 
     st.markdown("#### Anleihen-Steuerung und Begründung")
     c1, c2, c3 = st.columns(3)
@@ -364,6 +417,10 @@ def seite_taktik(ctx, bond: dict):
 
     werte_alle = dict(werte, sektoren=sektoren, duration=dur, tips=tips, begruendung=begr)
     pr = pruefe(werte_alle, ips, erw, bond.get("duration"))
+    for sek_, v_ in aktiv_bm_alle.items():   # Update 24: zusätzlich gegen die Benchmark-Gewichte der Dozenten-App
+        if abs(v_) > ips["sektor_abw_max"] + 1e-9:
+            pr.append(("warnung", f"{sek_}: {ui.de(v_, 3, True)} PP gegenüber der Benchmark ({bm_d}) – über der IPS-Grenze "
+                                  f"±{ui.de(ips['sektor_abw_max'], 0)} PP, falls die Dozenten-App mit diesen Gewichten misst"))
 
     import risiko
     st.markdown("#### Risiko dieser Taktik gegenüber der Benchmark")
@@ -425,8 +482,10 @@ def seite_taktik(ctx, bond: dict):
     R.h("Anlageklassen")
     R.tabelle(pd.DataFrame(pdf_kl, columns=["Anlageklasse", "Band IPS", "Zielgewicht", "Prüfung", "Orientierung"]), [36, 20, 20, 18, 86])
     R.h("Sektoren (Zielgewicht in % des Gesamtvermögens)")
-    R.tabelle(pd.DataFrame(pdf_sek, columns=["Sektor", "S&P 500", "Zielgewicht", "% der Aktien", "aktiv", "Orientierung"]),
-              [42, 16, 18, 18, 18, 68])
+    R.text(vergleich_txt, klein=True)
+    R.tabelle(pd.DataFrame(pdf_sek, columns=["Sektor", "S&P 500", "Bench.", "Bench. % Verm.", "Zielgewicht", "% der Aktien",
+                                             "aktiv vs. S&P", "aktiv vs. Bench.", "Orientierung"]),
+              [34, 13, 15, 15, 15, 14, 16, 16, 42])
     R.h("Anleihen und Begründung")
     R.text(f"Duration {ui.de(dur, 1)} J. · TIPS {ui.de(tips, 0)} % · Laufzeiten: {lz}")
     R.text(begr or "(keine Begründung)")

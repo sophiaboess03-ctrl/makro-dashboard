@@ -197,11 +197,31 @@ def _kurs_reihe(kurse: dict, hist: dict | None, ticker: str) -> pd.Series | None
     return None
 
 
-def index_info(tab: pd.DataFrame | None, kurse: dict | None = None, hist: dict | None = None) -> dict:
-    """Massgebliche Indexgewichte: neuster Stichtag, fortgeschrieben mit den Sektor-ETF-Kursen bis heute."""
+def stichtag_aus_benchmark(bm: dict | None) -> dict | None:
+    """Sektorgewichte «aktuell» der Benchmark-Datei der Dozenten-App als Stichtag (Update 24).
+    Das sind die Gewichte, mit denen die Dozenten-App selbst rechnet – genauer als die Fortschreibung mit SPDR-ETFs."""
+    if not bm or not bm.get("stand") or bm.get("sektoren") is None:
+        return None
+    s = bm["sektoren"]
+    gew = {r["sektor"]: float(r["w_akt"]) for _, r in s.iterrows()
+           if r["sektor"] in C.SEKTOREN and r["w_akt"] is not None and not pd.isna(r["w_akt"])}
+    if len(gew) < 8:
+        return None
+    return dict(stichtag=str(bm["stand"])[:10], quelle=f"Benchmark-Datei der Dozenten-App (Gewicht aktuell, Kurse "
+                                                        f"{pd.Timestamp(bm['stand']):%d.%m.%Y})",
+                person=bm.get("person") or "Benchmark-Datei", zeit=str(bm.get("zeit") or ""), gewichte=gew, benchmark=True)
+
+
+def index_info(tab: pd.DataFrame | None, kurse: dict | None = None, hist: dict | None = None,
+               extra: dict | None = None) -> dict:
+    """Massgebliche Indexgewichte: neuster Stichtag, fortgeschrieben mit den Sektor-ETF-Kursen bis heute.
+    Kandidaten: gespeicherte Stichtage (Blatt «sektor_index») und – ab Update 24 – die Gewichte «aktuell» der
+    Benchmark-Datei (`extra`). Es gilt der neuste; bei gleichem Datum der von Hand gespeicherte."""
     st_liste = stichtage(tab)
-    basis = st_liste[0] if st_liste else dict(stichtag=START_INDEX["stichtag"], quelle=START_INDEX["quelle"], person="Startwert",
-                                              zeit="", gewichte=START_INDEX["gewichte"])
+    kand = list(st_liste) + ([extra] if extra else [])
+    kand.sort(key=lambda x: (x["stichtag"], 0 if x.get("benchmark") else 1, x.get("zeit", "")), reverse=True)
+    basis = kand[0] if kand else dict(stichtag=START_INDEX["stichtag"], quelle=START_INDEX["quelle"], person="Startwert",
+                                      zeit="", gewichte=START_INDEX["gewichte"])
     w0 = _norm(basis["gewichte"])
     t0 = pd.Timestamp(basis["stichtag"])
     rend, bis, fehlt = {}, None, []
@@ -224,7 +244,38 @@ def index_info(tab: pd.DataFrame | None, kurse: dict | None = None, hist: dict |
     idx_r = sum(w0[s] / 100 * rend.get(s, 0) for s in C.SEKTOREN) if rend else None
     return dict(gewichte=gew, basis=w0, stichtag=basis["stichtag"], quelle=basis["quelle"], person=basis["person"],
                 fortgeschrieben=fort, bis=bis if fort else None, rendite=rend, index_rendite=idx_r, fehlt=fehlt,
-                anzahl_stichtage=len(st_liste), start=not st_liste)
+                anzahl_stichtage=len(st_liste), start=not kand, aus_benchmark=bool(basis.get("benchmark")))
+
+
+# ---------------------------------------------------------------------------
+# Vergleich: S&P 500 (Indexgewichte der App) gegen die Benchmark des Dozenten (Update 24)
+# ---------------------------------------------------------------------------
+def benchmark_sektoren() -> dict | None:
+    """Sektorgewichte der Benchmark-Datei: {gueltig, aktuell (je Sektor % des Aktienteils), datum_gueltig, datum_aktuell,
+    quelle}. None ohne Datei."""
+    try:
+        import benchmark as BM
+
+        d = BM.aktuell()
+        if not d:
+            return None
+        g, a = BM.sektor_gewichte("gueltig", d), BM.sektor_gewichte("aktuell", d)
+    except Exception:  # noqa: BLE001 – der Vergleich darf die Seite nie blockieren
+        return None
+    dg = d.get("stichtag") if d.get("gueltig", "alt") == "alt" else d.get("stand")
+
+    def _d(x):
+        return pd.Timestamp(x).strftime("%d.%m.%Y") if x else "?"
+    return dict(gueltig=g, aktuell=a, datum_gueltig=_d(dg), datum_aktuell=_d(d.get("stand")), quelle=d.get("quelle", ""),
+                person=d.get("person", ""), zeit=str(d.get("zeit") or ""))
+
+
+def index_abgleich(idx: dict, bm: dict | None, schwelle: float = 0.5) -> list[str]:
+    """Sektoren, in denen die Indexgewichte der App mehr als `schwelle` Pp. von «aktuell» der Benchmark-Datei abweichen."""
+    if not bm:
+        return []
+    return [f"{s} {ui.de(idx[s] - bm['aktuell'][s], 2, True)} Pp." for s in C.SEKTOREN
+            if abs(idx[s] - bm["aktuell"][s]) > schwelle]
 
 
 # ---------------------------------------------------------------------------
@@ -606,10 +657,15 @@ def seite_sektoren(ctx, kurse: dict):
     ziel = ziele(sek, idx)
     aktien_soll = float(ctx.alloc["aktien"])
     bekannt = [e.get("abweichung") for e in sek.values() if e.get("abweichung") is not None]
+    bm = benchmark_sektoren()
+    bm_ant = C.BENCHMARK["aktien"] / 100
 
     ui.kopf_kpis([
-        ("Benchmark (Indexgewichte)", f"Stichtag {pd.Timestamp(info['stichtag']):%d.%m.%Y}",
+        ("S&P 500 (Indexgewichte der App)", f"Stichtag {pd.Timestamp(info['stichtag']):%d.%m.%Y}",
          html.escape(info["quelle"][:60]) + (f" · fortgeschrieben bis {info['bis']:%d.%m.}" if info["fortgeschrieben"] else "")),
+        ("Benchmark (Dozent)", f"gültig {bm['datum_gueltig'][:6]}" if bm else "keine Datei",
+         (f"{ui.de(C.BENCHMARK['aktien'], 0)} % S&P 500 / {ui.de(C.BENCHMARK['anleihen'], 0)} % Treasuries · Datei-Stand "
+          f"{bm['datum_aktuell']}") if bm else "Datei laden: Analyse → Reiter «Benchmark & Active Share»"),
         ("Aktienquote (Taktik)", f"{ui.de(aktien_soll, 3)} %", f"Toleranz ±{ui.de(AKTIEN_TOL, 0)} Pp. · {html.escape(ctx.alloc['quelle_txt'][:50])}"),
         ("Aktive Wetten", f"{ui.de(sum(abs(a) for a in bekannt), 3)} Pp.",
          f"Summe {ui.de(sum(bekannt), 3, True)} Pp. (muss 0 sein) · {len(bekannt)}/11 mit Zahl"),
@@ -629,6 +685,11 @@ def seite_sektoren(ctx, kurse: dict):
                    "Am 30.11. die echten Gewichte im Tab «Indexgewichte» eintragen.")
     elif info["fehlt"]:
         st.caption("Fortschreibung nicht möglich (Kurse fehlen für " + ", ".join(info["fehlt"]) + ") – es gilt der Stand am Stichtag.")
+    abw_bm = index_abgleich(idx, bm)
+    if abw_bm:
+        st.warning("Die Indexgewichte der App weichen von den Gewichten «aktuell» der Benchmark-Datei "
+                   f"({bm['datum_aktuell']}) um mehr als 0,5 Pp. ab: {', '.join(abw_bm)}. Details im Tab «Indexgewichte».",
+                   icon=":material/compare_arrows:")
 
     if m_ := ss.pop("sa_news_meldung", None):
         st.info(m_, icon=":material/newspaper:")
@@ -668,20 +729,43 @@ def seite_sektoren(ctx, kurse: dict):
                                                                                      "regel_groesse", "regel_op", "regel_wert")})
         z_e, reg_e = ziele(entwurf, idx), regel_abweichungen(entwurf, idx)
         trig_e = {t["sektor"]: t for t in trigger_liste(entwurf, ctx.fred, kurse)}
+        bm_basis = "gueltig"
+        if bm:
+            bm_basis = st.segmented_control(
+                "Benchmark-Gewichte im Vergleich", ["gueltig", "aktuell"], default="gueltig", key="sa_bm_basis",
+                format_func=lambda b: f"gültig im Benchmark ({bm['datum_gueltig']})" if b == "gueltig"
+                else f"aktuell ({bm['datum_aktuell']})",
+                help="«gültig» = Gewichte, gegen die die Dozenten-App laut Datei misst. «aktuell» = dieselben Titel mit den "
+                     "Kursen vom Datei-Stand – die beste Schätzung für die Gewichte am Monatsende.") or "gueltig"
+        bm_w = bm[bm_basis] if bm else None
+        bm_txt = (bm["datum_gueltig"] if bm_basis == "gueltig" else bm["datum_aktuell"])[:6] if bm else ""
         zeilen = []
         for s in sorted(C.SEKTOREN, key=lambda x: -(entwurf[x].get("abweichung") or 0)):
             e, a, sc = entwurf[s], entwurf[s].get("abweichung"), score(entwurf[s])
             tr = trig_e[s]
-            zeilen.append({"Sektor": s, "Richtung": e["richtung"], "Abweichung": "–" if a is None else f"{ui.de(a, 3, True)} Pp.",
-                           "Index heute": f"{ui.de(idx[s], 3)} %", "Ziel % Aktien": "–" if z_e[s] is None else f"{ui.de(z_e[s], 3)} %",
-                           "Ziel % Gesamt": "–" if z_e[s] is None else f"{ui.de(z_e[s] * aktien_soll / 100, 3)} %",
-                           "Relativ": "–" if a is None or not idx[s] else f"{ui.de(a / idx[s] * 100, 0, True)} %",
-                           "Score": "–" if sc is None else ui.de(sc, 2, True), "Regel (Scorecard)": f"{ui.de(reg_e[s], 3, True)} Pp.",
-                           "Trigger": f"● {tr['stufe']}" if tr["stufe"] != L.KONTEXT else "Text"})
+            zeile = {"Sektor": s, "Richtung": e["richtung"], "Abweichung": "–" if a is None else f"{ui.de(a, 3, True)} Pp.",
+                     "S&P 500 heute": f"{ui.de(idx[s], 3)} %"}
+            if bm_w:
+                zeile[f"Benchmark {bm_txt}"] = f"{ui.de(bm_w[s], 3)} %"
+                zeile["S&P − Benchmark"] = f"{ui.de(idx[s] - bm_w[s], 3, True)} Pp."
+            zeile["Ziel % Aktien"] = "–" if z_e[s] is None else f"{ui.de(z_e[s], 3)} %"
+            if bm_w:
+                zeile["Ziel − Benchmark"] = "–" if z_e[s] is None else f"{ui.de(z_e[s] - bm_w[s], 3, True)} Pp."
+            zeile["Ziel % Gesamt"] = "–" if z_e[s] is None else f"{ui.de(z_e[s] * aktien_soll / 100, 3)} %"
+            if bm_w:
+                zeile["Benchmark % Gesamt"] = f"{ui.de(bm_w[s] * bm_ant, 3)} %"
+            zeile.update({"Relativ": "–" if a is None or not idx[s] else f"{ui.de(a / idx[s] * 100, 0, True)} %",
+                          "Score": "–" if sc is None else ui.de(sc, 2, True), "Regel (Scorecard)": f"{ui.de(reg_e[s], 3, True)} Pp.",
+                          "Trigger": f"● {tr['stufe']}" if tr["stufe"] != L.KONTEXT else "Text"})
+            zeilen.append(zeile)
         df = pd.DataFrame(zeilen)
         st.markdown("**Ergebnis: Zielgewichte** (Ziel % Gesamt = Ziel % Aktien × Aktienquote der Taktik; geht automatisch in die Taktik)")
         st.dataframe(ui.ampel_stil(df.drop(columns=["Richtung", "Abweichung"]), ["Trigger"]), hide_index=True, width="stretch",
-                     height=40 + 35 * 11)
+                     height=40 + 35 * 12)
+        st.caption("S&P 500 heute = Indexgewichte der App (Stichtag, mit den SPDR-Sektor-ETFs fortgeschrieben); das Ziel rechnet "
+                   "damit. Benchmark = Sektorgewichte des S&P-500-Teils der Dozenten-Benchmark (Benchmark-Datei)"
+                   + (f"; Benchmark % Gesamt = × {ui.de(C.BENCHMARK['aktien'], 0)} % Aktienteil der Benchmark" if bm else "")
+                   + ". Ziel − Benchmark ist die Abweichung, die die Dozenten-App sieht, solange sie mit diesen Gewichten misst.")
         c1, c2 = st.columns([1.3, 1])
         with c1:
             werte = sorted([(s, entwurf[s]["abweichung"] if entwurf[s]["abweichung"] is not None else
@@ -788,15 +872,19 @@ def seite_sektoren(ctx, kurse: dict):
             e, a, sc = sek[s], sek[s].get("abweichung"), score(sek[s])
             tr = next(t for t in trig if t["sektor"] == s)
             zp.append({"Sektor": s, "Richtung": e["richtung"], "Abweichung": "–" if a is None else f"{ui.de(a, 3, True)} Pp.",
-                       "Index heute": f"{ui.de(idx[s], 3)} %", "Ziel % Aktien": "–" if ziel[s] is None else f"{ui.de(ziel[s], 3)} %",
+                       "S&P 500 heute": f"{ui.de(idx[s], 3)} %",
+                       "Benchmark": f"{ui.de(bm_w[s], 3)} %" if bm_w else "–",
+                       "Ziel % Aktien": "–" if ziel[s] is None else f"{ui.de(ziel[s], 3)} %",
                        "Ziel % Gesamt": "–" if ziel[s] is None else f"{ui.de(ziel[s] * aktien_soll / 100, 3)} %",
                        "Relativ": "–" if a is None or not idx[s] else f"{ui.de(a / idx[s] * 100, 0, True)} %",
                        "Score": "–" if sc is None else ui.de(sc, 2, True), "Regel": f"{ui.de(reg[s], 3, True)} Pp.",
                        "Trigger": tr["stufe"] if tr["stufe"] != L.KONTEXT else "Text"})
         R.h("Sektorallokation" + (" (Startwerte, noch nicht gespeichert)" if sa["quelle"] == "Georg" else ""))
-        R.text(f"Index: Stichtag {info['stichtag']} ({info['quelle']})" + (f", fortgeschrieben bis {info['bis']:%d.%m.%Y}" if info["fortgeschrieben"] else "")
-               + f" · Aktienquote {ui.de(aktien_soll, 3)} %")
-        R.tabelle(pd.DataFrame(zp), [26, 20, 18, 18, 18, 18, 14, 12, 20, 16])
+        R.text(f"S&P 500: Stichtag {info['stichtag']} ({info['quelle']})" + (f", fortgeschrieben bis {info['bis']:%d.%m.%Y}" if info["fortgeschrieben"] else "")
+               + f" · Aktienquote {ui.de(aktien_soll, 3)} %"
+               + (f" · Benchmark: Dozenten-Datei, {('gültig ' + bm['datum_gueltig']) if bm_basis == 'gueltig' else ('aktuell ' + bm['datum_aktuell'])}"
+                  if bm else ""))
+        R.tabelle(pd.DataFrame(zp), [26, 20, 18, 18, 18, 18, 18, 14, 12, 20, 16])
         for s in C.SEKTOREN:
             e = sek[s]
             R.text(f"{s} ({e['richtung']}): {e.get('begruendung') or '-'} | Dagegen: {e.get('gegenargument') or '-'} | "
@@ -807,14 +895,34 @@ def seite_sektoren(ctx, kurse: dict):
         st.markdown("Eine Tabelle für das ganze Dashboard: Taktik, Risiko, Portfolio und Analyse rechnen mit diesen Gewichten. "
                     "Zwischen zwei Stichtagen schreibt die App die Gewichte mit den Kursen der SPDR-Sektor-ETFs fort "
                     "(neues Gewicht ∝ altes Gewicht × (1 + Sektorrendite)).")
-        zeilen = [{"Sektor": s, "ETF": C.SEKTOR_ETF[s], f"Stichtag {pd.Timestamp(info['stichtag']):%d.%m.}": f"{ui.de(info['basis'][s], 3)} %",
-                   "Rendite seit Stichtag": "–" if s not in info["rendite"] else f"{ui.de(info['rendite'][s] * 100, 1, True)} %",
-                   "Heute (fortgeschrieben)": f"{ui.de(idx[s], 3)} %", "Veränderung": f"{ui.de(idx[s] - info['basis'][s], 3, True)} Pp.",
-                   "Dozenten-App (fest)": f"{ui.de(C.SP500_GEWICHT_DOZENT[s], 3)} %"} for s in C.SEKTOREN]
+        zeilen = []
+        for s in C.SEKTOREN:
+            z_ = {"Sektor": s, "ETF": C.SEKTOR_ETF[s], f"Stichtag {pd.Timestamp(info['stichtag']):%d.%m.}": f"{ui.de(info['basis'][s], 3)} %",
+                  "Rendite seit Stichtag": "–" if s not in info["rendite"] else f"{ui.de(info['rendite'][s] * 100, 1, True)} %",
+                  "Heute (fortgeschrieben)": f"{ui.de(idx[s], 3)} %", "Veränderung": f"{ui.de(idx[s] - info['basis'][s], 3, True)} Pp."}
+            if bm:
+                z_[f"Benchmark gültig ({bm['datum_gueltig'][:6]})"] = f"{ui.de(bm['gueltig'][s], 3)} %"
+                z_[f"Benchmark aktuell ({bm['datum_aktuell'][:6]})"] = f"{ui.de(bm['aktuell'][s], 3)} %"
+                z_["App − Benchmark aktuell"] = f"{ui.de(idx[s] - bm['aktuell'][s], 3, True)} Pp."
+            else:
+                z_["Dozenten-App (fest)"] = f"{ui.de(C.SP500_GEWICHT_DOZENT[s], 3)} %"
+            zeilen.append(z_)
         st.dataframe(pd.DataFrame(zeilen), hide_index=True, width="stretch")
+        teile_ = []
         if info["index_rendite"] is not None:
-            st.caption(f"S&P 500 (aus Sektoren) seit Stichtag ≈ {ui.de(info['index_rendite'] * 100, 1, True)} %. "
-                       "Die Spalte «Dozenten-App» zeigt die fest hinterlegten Werte zum Vergleich; sie werden nicht mehr verwendet.")
+            teile_.append(f"S&P 500 (aus Sektoren) seit Stichtag ≈ {ui.de(info['index_rendite'] * 100, 1, True)} %.")
+        if info.get("aus_benchmark"):
+            teile_.append("Stichtag = Gewichte «aktuell» der Benchmark-Datei – automatisch, weil sie neuer sind als der letzte "
+                          "von Hand gespeicherte Stichtag. Ein neuerer Stichtag unten oder eine neuere Benchmark-Datei löst sie ab.")
+        if bm:
+            teile_.append(f"Benchmark = Sektorgewichte des S&P-500-Teils der Dozenten-Benchmark ({bm['quelle']}). «gültig» = "
+                          f"Gewichte, gegen die die Dozenten-App misst ({bm['datum_gueltig']}); «aktuell» = dieselben Titel mit den "
+                          f"Kursen vom {bm['datum_aktuell']}. Die SPDR-Sektor-ETFs der Fortschreibung deckeln grosse Titel "
+                          "(z. B. Nvidia, Apple, Microsoft in XLK) – nach starken Bewegungen einzelner Grosstitel ist «App − "
+                          "Benchmark aktuell» deshalb nicht null. Neue Benchmark-Datei laden: Analyse → nach «Kennzahlen berechnen» Reiter "
+                          "«Benchmark & Active Share» → «Benchmark-Datei der Dozenten-App aktualisieren».")
+        if teile_:
+            st.caption(" ".join(teile_))
         st.markdown("#### Neuen Stichtag eintragen")
         st.caption("Am 30.11. die echten Gewichte eintragen (Quelle: LSEG-Datei der Gruppe, SPDR-Sektor-ETFs, ChartRow oder "
                    "S&P-Factsheet). Vorausgefüllt mit den fortgeschriebenen Werten von heute.")
@@ -845,7 +953,7 @@ def seite_sektoren(ctx, kurse: dict):
                                         **{s: ui.de(x["gewichte"].get(s), 3) for s in C.SEKTOREN}} for x in liste]),
                          hide_index=True, width="stretch")
         R.h("Indexgewichte")
-        R.tabelle(pd.DataFrame(zeilen), [28, 12, 22, 26, 28, 24, 26])
+        R.tabelle(pd.DataFrame(zeilen), [26, 10, 18, 20, 22, 20, 22, 22, 24] if bm else [28, 12, 22, 26, 28, 24, 26])
 
     # --- Trigger -------------------------------------------------------------
     with t4:

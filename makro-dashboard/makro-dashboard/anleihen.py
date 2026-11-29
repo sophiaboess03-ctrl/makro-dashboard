@@ -349,11 +349,13 @@ def anleihen_tabelle(treas: pd.DataFrame, k: dict, defs: dict, szen: pd.DataFram
         else:
             continue
         kz = anleihe_kz(k, kupon, T, y, defs, pw)
-        nominal = betrag / (kurs / 100) if kurs else betrag
+        # Update 25: «Betrag USD» = alles, was der Kauf kostet (Clean + Marchzins) – der Marchzins liegt im Treasury-Budget.
+        mz1 = marchzins(1.0, kupon, faellig, kauf) if pd.notna(faellig) else 0.0       # Marchzins je 1 USD Nominal
+        nominal = betrag / (kurs / 100 + mz1) if kurs else betrag
         kup = kupon_termine(faellig, kauf, ende) if pd.notna(faellig) else []
-        mz = marchzins(nominal, kupon, faellig, kauf) if pd.notna(faellig) else 0.0
+        mz = nominal * mz1
         zeilen.append(dict(name=name, isin=isin, band=band, kupon=kupon, faellig=faellig, T=T, betrag=betrag, nominal=nominal,
-                           kurs=kurs, y=y, spread=(y - (y_bei(k, T) or y)) * 100, dv01=(betrag + mz) * kz["D"] / 1e4,
+                           clean=betrag - mz, kurs=kurs, y=y, spread=(y - (y_bei(k, T) or y)) * 100, dv01=betrag * kz["D"] / 1e4,
                            kupons_sim=nominal * kupon / 100 / 2 * len(kup), kupon_daten=", ".join(f"{d:%d.%m.%Y}" for d in kup),
                            marchzins=mz, art=art, **kz))
     df = pd.DataFrame(zeilen)
@@ -674,8 +676,9 @@ def bereich_analyse(ctx, fred: dict):
             kup_tot, mz_tot = float(df["kupons_sim"].sum()), float(df["marchzins"].sum())
             p_txt = " · ".join(f"{defs[s_]['kurz']} {pw[s_] * 100:.0f} %" for s_ in defs)
             st.caption(f"Marchzins = aufgelaufener Zins seit dem letzten Kupon, den ihr beim Kauf am {kauf:%d.%m.} zusätzlich zum "
-                       "Clean-Kurs bezahlt (Dirty = Clean + Marchzins). Rechnet die Dozenten-App mit Dirty-Preisen, fehlt dieser "
-                       "Betrag im Cash. Konvexität: Wertänderung ≈ −Duration × Δy + ½ × Konvexität × Δy².")
+                       "Clean-Kurs bezahlt (Dirty = Clean + Marchzins). Ab Update 25 ist er im «Betrag USD» enthalten: Betrag = "
+                       "Nominal × Kurs + Marchzins, das Nominal wird daraus gerechnet – so bleibt der ganze Kauf im Treasury-Budget. "
+                       "Konvexität: Wertänderung ≈ −Duration × Δy + ½ × Konvexität × Δy².")
             st.caption("Rendite = Yield to Maturity (halbjährlich). Mit «Kurs %» aus der Liste rechnet die App die Rendite aus dem Kurs "
                        "und hält den Abstand (Spread) zur FRED-Kurve fest; ohne Kurs liegt die Anleihe auf der Kurve. Carry + Roll = "
                        "Ertrag in einem Monat bei unveränderter Kurve. Puffer = so viele bp darf die Rendite steigen, bevor die Anleihe "

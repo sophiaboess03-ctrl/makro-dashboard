@@ -48,7 +48,14 @@ def berechne(fred: dict, labels: dict, tabellen: dict, hist: dict | None = None,
 
     hist = hist or {}
     # Eine Quelle für die S&P-500-Sektorgewichte im ganzen Dashboard (Seite «Sektorallokation»)
-    sek_index = SK.index_info(tabellen.get("sektor_index"), kurse, hist)
+    # Update 24: die Gewichte «aktuell» der Benchmark-Datei (Dozenten-App) zählen als Stichtag mit – es gilt der neuste
+    try:
+        import benchmark as BM
+
+        bm_stichtag = SK.stichtag_aus_benchmark(BM.aus_tabellen(tabellen))
+    except Exception:  # noqa: BLE001
+        bm_stichtag = None
+    sek_index = SK.index_info(tabellen.get("sektor_index"), kurse, hist, extra=bm_stichtag)
     C.SP500_GEWICHT.update(sek_index["gewichte"])
     daten = L.Daten(fred, tabellen["werte"], labels)
     status = L.status(daten)

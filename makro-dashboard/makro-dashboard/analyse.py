@@ -1302,6 +1302,57 @@ def _ak_deckeln(df: pd.DataFrame, i: int, offen: set | None = None):
     df.at[i, "Gewicht %"] = _fz_pct(neu / basis * 100) if neu is not None and basis > 0 else ""
 
 
+FUELL_TOL = 0.0005   # %-Zeilen innerhalb 0,05 % des freien Budgets gelten als «ganzes Budget»
+
+
+def ganze_stuecke(ziel: dict, kurs: dict, grenze: float) -> dict:
+    """Zielbeträge (USD) → ganze Stücke, Summe ≤ grenze, übrig bleibt so wenig wie möglich (Update 25).
+    1. abrunden; 2. aufrunden, wo ≥ ½ Stück fehlt (grösster Bruchteil zuerst); 3. Rest auffüllen, je Titel höchstens
+    1 Stück über dem abgerundeten Wert (grösster fehlender Bruchteil zuerst); 4. was dann noch übrig ist, Stück für Stück
+    an den Titel, dessen Abweichung vom Ziel dadurch am wenigsten wächst – bis der Rest kleiner ist als der Kurs jedes
+    Titels. Ergebnis: Rest < günstigster Kurs (meist wenige USD bis ein paar Dutzend USD)."""
+    ids = [i for i in ziel if kurs.get(i) and kurs[i] > 0 and ziel[i] > 0]
+    menge = {i: 0 for i in ziel}
+    if not ids:
+        return menge
+    for i in ids:
+        menge[i] = math.floor(ziel[i] / kurs[i] + 1e-9)
+    rest = grenze - sum(menge[i] * kurs[i] for i in ids)
+    if rest < 0:   # Ziele über der Grenze (sollte vorher gekürzt sein) – von den grössten Titeln wegnehmen
+        for i in sorted(ids, key=lambda j: -menge[j] * kurs[j]):
+            while rest < -1e-6 and menge[i] > 0:
+                menge[i] -= 1
+                rest += kurs[i]
+    bruch = sorted(ids, key=lambda i: -(ziel[i] / kurs[i] - menge[i]))
+    for i in bruch:
+        if ziel[i] / kurs[i] - menge[i] >= 0.5 and kurs[i] <= rest + 1e-6:
+            menge[i] += 1
+            rest -= kurs[i]
+    for i in bruch:
+        if menge[i] * kurs[i] < ziel[i] - 1e-6 and kurs[i] <= rest + 1e-6:
+            menge[i] += 1
+            rest -= kurs[i]
+    for _ in range(20000):
+        passt = [i for i in ids if kurs[i] <= rest + 1e-6]
+        if not passt:
+            break
+        i = min(passt, key=lambda j: (abs((menge[j] + 1) * kurs[j] - ziel[j]) - abs(menge[j] * kurs[j] - ziel[j])) / max(ziel[j], 1.0))
+        menge[i] += 1
+        rest -= kurs[i]
+    # Die Tabelle zeigt Beträge auf ganze USD gerundet – die Summe der gerundeten Beträge darf die Grenze nicht übersteigen
+    for _ in range(1000):
+        ueber = sum(round(menge[i] * kurs[i]) for i in ids) - grenze
+        if ueber <= 1e-6:
+            break
+        kand = [i for i in ids if menge[i] > 0]
+        if not kand:
+            break
+        i = min(kand, key=lambda j: (abs((menge[j] - 1) * kurs[j] - ziel[j]) - abs(menge[j] * kurs[j] - ziel[j])) / max(ziel[j], 1.0)
+                if kurs[j] >= ueber - 1e-6 else float("inf"))
+        menge[i] -= 1
+    return menge
+
+
 def _prozent_verteilen(df: pd.DataFrame) -> pd.DataFrame:
     """Alle Zeilen mit fixem Gewicht % gemeinsam in ganze Stücke umrechnen (Update 9.2):
     - auf die **nächste** ganze Stückzahl gerundet (nicht mehr immer abgerundet), solange Summe der Ziele und Aktienbudget
@@ -1327,20 +1378,11 @@ def _prozent_verteilen(df: pd.DataFrame) -> pd.DataFrame:
         _meldung(f"Die Titel mit fixem Gewicht % brauchen zusammen {ui.de(total, 0)} USD, im Aktienbudget sind noch "
                  f"{ui.de(frei, 0)} USD frei (Aktien {ui.de(b['pct']['aktien'], 3)} % = {ui.de(b['budget_a'], 0)} USD) – "
                  f"alle wurden im gleichen Verhältnis auf {ui.de(f * 100, 1)} % gekürzt. Stimmt «Aktien %» mit eurem Modell überein?")
-    grenze = min(sum(ziel.values()), frei)
-    menge = {i: math.floor(ziel[i] / kurs[i] + 1e-9) for i in zeilen}
-    rest = grenze - sum(menge[i] * kurs[i] for i in zeilen)
-    bruch = sorted(zeilen, key=lambda i: -(ziel[i] / kurs[i] - menge[i]))
-    for i in bruch:                      # aufrunden, wo ≥ ½ Stück fehlt und es noch Platz hat (grösster Rest zuerst)
-        if ziel[i] / kurs[i] - menge[i] >= 0.5 and kurs[i] <= rest + 1e-6:
-            menge[i] += 1
-            rest -= kurs[i]
-    # Update 11: übrig gebliebenes Budget weiter auffüllen (grösster fehlender Bruchteil zuerst, je Titel höchstens 1 Stück
-    # über dem abgerundeten Wert) – so kommt die Summe so nah wie möglich an 100 % bzw. die Aktienquote heran.
-    for i in bruch:
-        if menge[i] * kurs[i] < ziel[i] - 1e-6 and kurs[i] <= rest + 1e-6:
-            menge[i] += 1
-            rest -= kurs[i]
+    summe_ziel = sum(ziel.values())
+    # Update 25: Ergeben die %-Zeilen (fast) das ganze freie Budget, wird das Budget bis auf wenige USD gefüllt –
+    # Rundungen der eingetippten % (2–4 Nachkommastellen) lassen sonst schnell einige hundert USD liegen.
+    grenze = frei if summe_ziel >= frei * (1 - FUELL_TOL) else min(summe_ziel, frei)
+    menge = ganze_stuecke(ziel, kurs, grenze)
     for i in zeilen:
         df.at[i, "Menge"] = _fz_menge(menge[i])
         df.at[i, "Betrag USD"] = _fz(menge[i] * kurs[i])
@@ -1481,29 +1523,35 @@ def sektor_anteile(ist: dict, neu: dict, ausgleich: bool = True) -> dict:
 
 
 def sektor_skalieren(df: pd.DataFrame, anteile: dict, ziel_summe: float, basis: float) -> pd.DataFrame:
-    """Titel je Sektor proportional auf den neuen Sektoranteil bringen: Betrag × (Ziel des Sektors / Ist des Sektors),
-    dann ganze Stücke (abgerundet). Das Verhältnis der Titel innerhalb des Sektors bleibt gleich.
+    """Titel je Sektor proportional auf den neuen Sektoranteil bringen: Ziel = Betrag × (Ziel des Sektors / Ist des Sektors).
+    Das Verhältnis der Titel innerhalb des Sektors bleibt gleich. Ab Update 25 werden die ganzen Stücke gemeinsam verteilt
+    (`ganze_stuecke`): nicht mehr jeder Titel abgerundet, sondern das Budget bis auf weniger als den günstigsten Kurs gefüllt.
     ziel_summe = Aktien gesamt in USD nach dem Anpassen (anteile in % davon); basis = USD-Basis von «Gewicht %»."""
     df = df.copy().reset_index(drop=True)
     ist, summe = sektor_ist(df)
     wert_s = {s: ist[s] * summe / 100 for s in ist}
+    ziel, kurs = {}, {}
     for i in df.index:
         b = _num(df.at[i, "Betrag USD"]) or 0.0
         s = _sektor_von(df.at[i, "Sektor"])
         if not _txt(df.at[i, "Ticker"]).strip() or b <= 0 or s not in anteile or wert_s.get(s, 0) <= 0:
             continue
-        ziel = b * (ziel_summe * anteile[s] / 100) / wert_s[s]
-        kurs = _num(df.at[i, "Kurs USD"])
-        if kurs:
-            menge = math.floor(ziel / kurs + 1e-9)
-            betrag = menge * kurs
-            df.at[i, "Menge"] = _fz_menge(menge)
+        ziel[i] = b * (ziel_summe * anteile[s] / 100) / wert_s[s]
+        kurs[i] = _num(df.at[i, "Kurs USD"])
+    mit_kurs = {i: z for i, z in ziel.items() if kurs.get(i)}
+    menge = ganze_stuecke(mit_kurs, kurs, sum(mit_kurs.values()))
+    for i, z in ziel.items():
+        if kurs.get(i):
+            betrag = menge[i] * kurs[i]
+            df.at[i, "Menge"] = _fz_menge(menge[i])
         else:
-            betrag = ziel
+            betrag = z
         df.at[i, "Betrag USD"] = _fz(betrag)
-        df.at[i, "Gewicht %"] = _fz_pct(betrag / basis * 100) if basis > 0 else ""
-        if _txt(df.at[i, "Fix"]) != "%":           # %-Zeilen bleiben %-fix (mit neuem Gewicht), sonst gilt die neue Stückzahl
-            df.at[i, "Fix"] = "Stück" if kurs else "USD"
+        if _txt(df.at[i, "Fix"]) == "%":            # %-Zeilen bleiben %-fix: Gewicht % = neues Ziel (Ist % zeigt das Erreichte)
+            df.at[i, "Gewicht %"] = _fz_pct(z / basis * 100) if basis > 0 else ""
+        else:                                       # sonst gilt die neue Stückzahl
+            df.at[i, "Gewicht %"] = _fz_pct(betrag / basis * 100) if basis > 0 else ""
+            df.at[i, "Fix"] = "Stück" if kurs.get(i) else "USD"
     return df
 
 
@@ -1549,9 +1597,11 @@ def _sek_form(sfx: str, aktion: str, ziele: dict):
     ss.pop("an_sek_vorschlag", None)
     neu_ist, neu_summe = sektor_ist(ss["an_aktien"])
     geaendert = [s for s in ist if abs(neu_ist.get(s, 0) - ist[s]) >= 0.05]
+    b2 = budget(ss)
     _meldung("Sektorgewichte angewendet" + (f" ({', '.join(geaendert)})" if geaendert else " – nichts geändert")
-             + f": Aktien gesamt {ui.de(summe, 0)} → {ui.de(neu_summe, 0)} USD. Titel innerhalb eines Sektors behalten ihr Verhältnis "
-               "(ganze Stücke, abgerundet).")
+             + f": Aktien gesamt {ui.de(summe, 0)} → {ui.de(neu_summe, 0)} USD"
+             + (f", Rest im Aktienbudget {ui.de(b2['rest_a'], 0)} USD" if b2["kapital"] > 0 else "")
+             + ". Titel innerhalb eines Sektors behalten ihr Verhältnis (ganze Stücke, gemeinsam verteilt).")
 
 
 # ---------------------------------------------------------------------------
@@ -2033,8 +2083,12 @@ def treasury_betraege(zeilen: list[dict], quelle: str, budget_t: float, kapital:
     for x in zeilen:
         if quelle == "betrag":
             b.append(x["betrag"] or 0.0)
-        elif quelle == "nominal":
-            b.append((x["nominal"] or 0.0) * ((x["kurs"] or 100.0) / 100))
+        elif quelle == "nominal":      # Update 25: + Marchzins am Kauftag (Betrag = alles, was der Kauf kostet)
+            import portfolio as P
+
+            kauf = max(pd.Timestamp(C.SIMULATION_START), pd.Timestamp.today().normalize())
+            mz = P.marchzins(x["nominal"] or 0.0, x.get("kupon") or 0.0, x.get("faellig"), kauf) if x.get("faellig") is not None else 0.0
+            b.append((x["nominal"] or 0.0) * ((x["kurs"] or 100.0) / 100) + mz)
         elif quelle == "gewicht":
             b.append((x["gewicht"] or 0.0) / 100 * (kapital if gewicht_bezug == "gesamt" else budget_t))
         else:
@@ -2105,7 +2159,7 @@ def _treasury_bereich():
         z = d["zeilen"]
         quellen = [q for q, ok in (("betrag", any(x["betrag"] for x in z)), ("nominal", any(x["nominal"] for x in z)),
                                    ("gewicht", any(x["gewicht"] for x in z)), ("gleich", True)) if ok]
-        namen_q = {"betrag": "Betrag aus der Liste", "nominal": "Nominal × Kurs", "gewicht": "Gewicht aus der Liste",
+        namen_q = {"betrag": "Betrag aus der Liste", "nominal": "Nominal × Kurs + Marchzins", "gewicht": "Gewicht aus der Liste",
                    "gleich": "Treasury-Budget gleich verteilen"}
         b = budget(ss)
         o1, o2 = st.columns([1.6, 1.4])
@@ -2203,7 +2257,8 @@ def _sektor_bereich(ctx, eigene_ansicht: bool = False):
         b = budget(ss)
         st.caption(f"Anteile in % der investierten Aktien ({ui.de(summe, 0)} USD) – wie die Ziele der Sektorallokation "
                    "(Index + geplante Abweichung). **Neu %** ändern und «Sektorgewichte anwenden»: Die Titel des Sektors werden "
-                   "im gleichen Verhältnis grösser bzw. kleiner, ganze Stücke abgerundet.")
+                   "im gleichen Verhältnis grösser bzw. kleiner (ganze Stücke). Mit «ganzes Aktienbudget» bleibt danach weniger "
+                   "als der Kurs der günstigsten Aktie übrig.")
         if vs:
             st.info("Ziele der Sektorallokation in «Neu %» eingesetzt – prüfen und mit «Sektorgewichte anwenden» übernehmen."
                     + (" Sektoren ohne Titel fehlen, darum wurden die Ziele der übrigen auf 100 % hochgerechnet." if fehlen else ""),
@@ -2227,6 +2282,7 @@ def _sektor_bereich(ctx, eigene_ansicht: bool = False):
                         help="Ein: Nur die geänderten Sektoren gelten wie eingegeben, die anderen werden im gleichen Verhältnis "
                              "kleiner bzw. grösser. Aus: Jeder Sektor gilt genau wie eingegeben – die Aktiensumme ändert sich.")
             o2.radio("Aktien gesamt danach", ["gleich", "budget"], horizontal=True, key=f"an_sek_summe{skey}",
+                     index=1 if b["budget_a"] > 0 else 0,
                      format_func=lambda x: f"wie jetzt ({ui.de(summe, 0)} USD)" if x == "gleich"
                      else f"ganzes Aktienbudget ({ui.de(b['budget_a'], 0)} USD)",
                      help="«Ganzes Aktienbudget» verteilt Kapital × Aktien-% nach den Sektoranteilen – so lässt sich das "
@@ -4093,7 +4149,7 @@ def _excel_export(ctx, fred: dict) -> bytes:
         tr_out = pd.DataFrame({
             "Bezeichnung": tr_df["name"], "ISIN": tr_df["isin"], "Laufzeitband": tr_df["band"], "Kupon %": tr_df["kupon"],
             "Fälligkeit": tr_df["faellig"].map(lambda d: d.date() if pd.notna(d) else None), "Restlaufzeit J.": tr_df["T"],
-            "Betrag USD": tr_df["betrag"], "Nominal USD": tr_df["nominal"], "Gewicht %": tr_df["gewicht"], "Kurs %": tr_df["kurs"],
+            "Betrag USD (inkl. Marchzins)": tr_df["betrag"], "Clean USD": tr_df["clean"], "Nominal USD": tr_df["nominal"], "Gewicht %": tr_df["gewicht"], "Kurs %": tr_df["kurs"],
             "Rendite %": tr_df["y"], "Spread bp": tr_df["spread"], "Mod. Duration": tr_df["D"], "Konvexität": tr_df["konv"],
             "DV01 USD": tr_df["dv01"], "Kupons bis 28.02. USD": tr_df["kupons_sim"], "Kupontermine": tr_df["kupon_daten"],
             "Marchzins USD": tr_df["marchzins"]})

@@ -116,12 +116,15 @@ def vorschlag(eingabe: dict, datum: pd.Timestamp, fred: dict, info_fn) -> tuple[
             y = P.kurve_rendite(P.kurve_am(fred, datum), T)
             kurs = round(P.preis(kupon, T, y), 4) if y is not None else None
             quelle = "Zinskurve FRED" if kurs is not None else "fehlt"
-        nominal = math.floor(betrag / (kurs / 100) / 100) * 100 if kurs else None
+        # Update 25: Betrag der Analyse = Clean + Marchzins → Nominal so, dass beides zusammen im Betrag aufgeht
+        mz1 = P.marchzins(1.0, kupon, faellig, datum)
+        nominal = math.floor(betrag / (kurs / 100 + mz1) / 100) * 100 if kurs else None
         mz = P.marchzins(nominal, kupon, faellig, datum) if nominal else 0.0
         zt.append({"Bezeichnung": _txt(r.get("Bezeichnung")) or treasury_name(kupon, faellig), "ISIN": _txt(r.get("ISIN")).upper(),
                    "Kupon %": kupon,
                    "Fälligkeit": faellig.date(), "Nominal USD": ui.de(nominal, 0) if nominal else "", "Kurs %": kurs,
-                   "Marchzins USD": ui.de(mz, 0), "Kurs-Quelle": quelle, "Betrag aus Vorauswahl": ui.de(betrag, 0), "Begründung": ""})
+                   "Marchzins USD": ui.de(mz, 0), "Kurs-Quelle": quelle, "Betrag inkl. Marchzins (Vorauswahl)": ui.de(betrag, 0),
+                   "Begründung": ""})
     return pd.DataFrame(za), pd.DataFrame(zt), hinweise
 
 
@@ -275,7 +278,7 @@ def bereich(ctx, fred: dict, gespeichert: pd.DataFrame):
         if len(vor["treas"]):
             st.markdown(f"**Treasuries** · {len(vor['treas'])} Anleihen · Nominal, Kurs und Begründung änderbar")
             treas = st.data_editor(vor["treas"], hide_index=True, width="stretch", key=f"ue_t{v}",
-                                   disabled=["Kupon %", "Fälligkeit", "Marchzins USD", "Kurs-Quelle", "Betrag aus Vorauswahl"],
+                                   disabled=["Kupon %", "Fälligkeit", "Marchzins USD", "Kurs-Quelle", "Betrag inkl. Marchzins (Vorauswahl)"],
                                    column_config={"Nominal USD": st.column_config.TextColumn(help="z. B. 3'000'000"),
                                                   "Kurs %": st.column_config.NumberColumn(min_value=0.0, format="%.4f"),
                                                   "Kupon %": st.column_config.NumberColumn(format="%.3f"),
