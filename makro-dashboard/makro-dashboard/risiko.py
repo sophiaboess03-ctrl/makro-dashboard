@@ -96,6 +96,10 @@ def _berechne(defs_json, p_json, sig_json, cpi_json, bond_json, taktik_json, kur
         beitrag=beitrag, te_teil={k: float(d[k].std() * np.sqrt(12)) for k in TEILE},
         e_teil={k: float(d[k].mean()) for k in TEILE},
         szen={s: dict(r_p=float(g["r_p_3m"].mean()), r_b=float(g["r_b_3m"].mean()), aktiv=float(g["aktiv_3m"].mean()),
+                      # Benchmark 50/50 zerlegt (Update 22): S&P 500 und Treasury-Benchmark je 3 Mt., Carry, Streuungen
+                      sp500=float(g["sp500"].mean() * 3), anl_b=float(g["anl_b"].mean() * 3), anl_p=float(g["anl_p"].mean() * 3),
+                      carry_b=float(bond.get("rendite", 4.5) / 4), s_b=float(g["r_b_3m"].std()), s_p=float(g["r_p_3m"].std()),
+                      s_akt=float(g["aktiv_3m"].std()), p_besser=float((g["aktiv_3m"] > 0).mean() * 100),
                       **{k: float(g[f"{k}_3m"].mean()) for k in TEILE}) for s, g in d.groupby("szenario")},
         anl=dict(T=T_p, y=y_p, D=D_p), sek_akt=sek_akt,
         bear_anl_3m=float(d.loc[d["szenario"] == "ic_bear", "anl_p"].mean() * 3) if (d["szenario"] == "ic_bear").any() else None,

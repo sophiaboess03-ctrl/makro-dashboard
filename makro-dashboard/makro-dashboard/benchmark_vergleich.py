@@ -868,9 +868,14 @@ def _tab_risiko(ctx, quelle, eingabe, rp, bf, k_p, k_b, dat, fred, lade_kurse, R
     k_s = A.kennzahlen(bf["r_spy"], bf["rf"], bf["r_spy"])
     held = rp["w_aktien"].abs() > 1e-6
     k_a = A.kennzahlen(rp["r_aktien"][held], bf["rf"], bf["r_spy"]) if held.sum() >= 20 else {}
+    # alle Spalten gegen dieselbe Benchmark 50/50 (vorher «Unsere Aktien» gegen den S&P 500 unter der Zeile «vs. Benchmark»);
+    # gegen den S&P 500 stehen TE und IR in eigenen Zeilen («vs. S&P 500»)
     if k_a:
-        k_a.update(A.vs_benchmark(rp["r_aktien"][held], bf["r_spy"], k_a, k_s))
-    k_b = dict(k_b)
+        k_a.update(A.vs_benchmark(rp["r_aktien"][held], bf["r_b"], k_a, k_b))
+    if k_s:
+        k_s.update(A.vs_benchmark(bf["r_spy"], bf["r_b"], k_s, k_b))
+        k_s["_referenz"] = {"ir"}
+    k_b = A.als_referenz(dict(k_b), "bench")
     if dat.get("erg") is not None:
         for n_, k_ in (("Vorauswahl", k_p), ("Aktienteil", k_a)):
             for key in ("active_share", "active_share_ges"):
