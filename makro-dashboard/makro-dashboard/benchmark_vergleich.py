@@ -539,10 +539,11 @@ def seite_benchmark(ctx, fred: dict, lade_kurse):
 
     lo_as, hi_as = float(ctx.ips.get("active_share_min") or 0), float(ctx.ips.get("active_share_max") or 100)
     as_wert = as_["active_share"] if as_ else None
+    bt = "" if dat["realisiert"] else A.BT      # Rückblick mit heutigen Gewichten = Backtest (Look-ahead)
     kpis = [
         ("Unser Portfolio", _usd(float(wert_p.iloc[-1])), f"Start {_usd(start)} · {A._pct(g_p, 2, True)}"),
         ("Benchmark-Portfolio", _usd(float(wert_b.iloc[-1])), f"gleicher Start · {A._pct(g_b, 2, True)}"),
-        ("Mehrrendite", f"<span style='color:{_farbe(g_p - g_b)}'>{ui.de(g_p - g_b, 2, True)} Pp.</span>",
+        ("Mehrrendite" + bt, f"<span style='color:{_farbe(g_p - g_b)}'>{ui.de(g_p - g_b, 2, True)} Pp.</span>",
          f"{_usd(float(wert_p.iloc[-1] - wert_b.iloc[-1]))} · IPS-Ziel {ui.de(ctx.ips.get('rendite_rel'), 1, True)} Pp. p.a."),
         ("Active Share (Aktien)", f"<span style='color:{ui.FARBE['Grün'] if as_wert is not None and lo_as <= as_wert <= hi_as else ui.FARBE['Rot']}'>"
          f"{A._pct(as_wert)}</span>" if as_wert is not None else "–",
@@ -557,14 +558,16 @@ def seite_benchmark(ctx, fred: dict, lade_kurse):
         te_max = float(ctx.ips.get("te_max") or 0)
         k2 = [("Tracking Error vs. Benchmark", f"<span style='color:{ui.FARBE['Grün'] if not te_max or (k_p.get('te_bench') or 0) <= te_max else ui.FARBE['Rot']}'>"
                f"{A._pct(k_p.get('te_bench'))}</span>", f"IPS höchstens {ui.de(te_max, 1)} %"),
-              ("Information Ratio", A._zahl(k_p.get("ir_bench")), "Mehrrendite p.a. / Tracking Error"),
+              ("Information Ratio" + bt, A._zahl(k_p.get("ir_bench")), "Mehrrendite p.a. / Tracking Error"),
               ("Volatilität p.a.", A._pct(k_p.get("vola")), f"Benchmark {A._pct(k_b.get('vola'))}"),
               ("Max. Drawdown", A._pct(k_p.get("mdd")), f"Benchmark {A._pct(k_b.get('mdd'))}")]
         ui.kopf_kpis(k2)
         R.kpis(k2)
     if not dat["realisiert"]:
-        st.caption("Rückblick: heutige Gewichte über den ganzen Zeitraum gehalten (täglich auf die Gewichte zurückgesetzt) – so wäre "
-                   "das Portfolio gegen die Benchmark gelaufen, keine echte Performance.")
+        st.caption("Rückblick (Backtest): heutige Gewichte über den ganzen Zeitraum gehalten (täglich auf die Gewichte zurückgesetzt) – "
+                   "so wäre das Portfolio gegen die Benchmark gelaufen, keine echte Performance. Mehrrendite und IR enthalten "
+                   "Look-ahead-Bias (Titel mit dem Wissen von heute gewählt); die Erwartung steht in der Analyse unter "
+                   "«Erwartung (vorausschauend)».")
 
     t1, t2, t3, t4, t5 = st.tabs(["Wertentwicklung", "Woher kommt der Unterschied?", "Zusammensetzung", "Benchmark-Portfolio", "Risiko"])
     with t1:
@@ -877,7 +880,8 @@ def _tab_risiko(ctx, quelle, eingabe, rp, bf, k_p, k_b, dat, fred, lade_kurse, R
     tabellen = []
     if k_p:
         st.markdown(f"**Kennzahlen im Zeitraum** ({ZEITRAUM.get(st.session_state.get('bv_zr'), '')})")
-        vt = A.vergleichstabelle({"Unser Portfolio": k_p, "Unsere Aktien": k_a, A.BENCH: k_b, "S&P 500": k_s})
+        vt = A.vergleichstabelle({"Unser Portfolio": k_p, "Unsere Aktien": k_a, A.BENCH: k_b, "S&P 500": k_s},
+                                 backtest=not dat.get("realisiert"))
         st.dataframe(vt, hide_index=True, width="stretch", column_config={"Bedeutung": st.column_config.TextColumn(width="large")})
         tabellen.append(("Kennzahlen im Zeitraum", vt))
         dd = lambda r: ((1 + r).cumprod() / (1 + r).cumprod().cummax() - 1) * 100  # noqa: E731
@@ -905,7 +909,7 @@ def _tab_risiko(ctx, quelle, eingabe, rp, bf, k_p, k_b, dat, fred, lade_kurse, R
         if st_ and not st_.get("fehler"):
             kk = st_["erg"]["k"]
             vt2 = A.vergleichstabelle({"Unser Portfolio (heute)": kk.get("Vorauswahl", {}), "Unsere Aktien": kk.get("Aktienteil", {}),
-                                       A.BENCH: kk.get(A.BENCH, {}), "S&P 500": kk.get("S&P 500", {})})
+                                       A.BENCH: kk.get(A.BENCH, {}), "S&P 500": kk.get("S&P 500", {})}, backtest=True)
             st.dataframe(vt2, hide_index=True, width="stretch", column_config={"Bedeutung": st.column_config.TextColumn(width="large")})
             tabellen.append(("Mit heutigen Gewichten (12 Monate)", vt2))
         else:

@@ -15,7 +15,8 @@ Die Verbindung: jede IPS-Aussage wird in eine messbare Portfolio-Kennzahl mit Gr
 Gemessen wird doppelt, wo möglich:
 - historisch (ex post): heutige Gewichte mit den Tagesrenditen der gewählten Periode (analyse.rechne),
 - ex ante: Szenario-Simulation des Dashboards (risiko.berechne, 3 Monate bis Saisonende) mit Aufteilung, Sektoren und Duration
-  des Portfolios.
+  des Portfolios (ab Update 21 plus das Risiko der Titelauswahl gegenüber den Sektor-ETFs, historisch geschätzt und
+  unabhängig dazugezählt).
 """
 from __future__ import annotations
 
@@ -143,8 +144,14 @@ def messwerte_portfolio(ctx, erg: dict, pos: pd.DataFrame, total: float, cash: f
     if mit_ex_ante and total > 0:
         r = ex_ante(ctx, a_pct, t_pct, c_pct, {s: sek_pct.get(s, 0.0) * a_pct / 100 for s in C.SEKTOREN}, duration)
         if r:
-            m.update(vola_ea=r["vola"], es95_3=r["es95_3"], var95_3=r["var95_3"], e3=r["e3"], e3_b=r["e3_b"], akt3=r["akt3"],
-                     te_ea=r["te"], bear_3m=(r.get("szen") or {}).get("ic_bear", {}).get("r_p"), s3=r["s3"])
+            # Titelauswahl (Update 21): die Simulation kennt nur Aufteilung, Sektoren und Duration. Das Risiko der Titel
+            # gegenüber ihren Sektor-ETFs (analyse.titelrisiko, historisch) kommt unabhängig dazu.
+            sel = erg.get("titel")
+            te_sel = (ak_w / total) * sel["te"] if sel and total else 0.0
+            m.update(vola_ea=(r["vola"] ** 2 + te_sel ** 2) ** 0.5, es95_3=r["es95_3"], var95_3=r["var95_3"], e3=r["e3"],
+                     e3_b=r["e3_b"], akt3=r["akt3"], te_ea=(r["te"] ** 2 + te_sel ** 2) ** 0.5, te_ea_makro=r["te"],
+                     te_titel=te_sel if sel else None, bear_3m=(r.get("szen") or {}).get("ic_bear", {}).get("r_p"),
+                     s3=(r["s3"] ** 2 + te_sel ** 2 * 3 / 12) ** 0.5, _ea=r)
     return m
 
 
@@ -283,7 +290,11 @@ def gap_analyse(ips: dict, alloc: dict, m: dict) -> list[dict]:
     add("SAA und Benchmark", "Wie weit das Portfolio von der Benchmark des Dozenten abweichen darf", "Tracking Error vs. Benchmark 50/50",
         f"≤ {_d(temax, 1)} % p.a.", " · ".join(x for x in (f"hist. {_d(m.get('te_hist'), 2)} %" if m.get("te_hist") is not None else "",
                                                           f"ex ante {_d(m.get('te_ea'), 2)} %" if m.get("te_ea") is not None else "") if x) or "–",
-        st_te, "relatives Risikoziel")
+        st_te, "relatives Risikoziel" + (f"; ex ante = Szenarien {_d(m.get('te_ea_makro'), 2)} % (Aufteilung, Sektoren, Duration) "
+                                         f"+ Titelauswahl {_d(m.get('te_titel'), 2)} % (gegen die Sektor-ETFs, historisch)"
+                                         if m.get("te_titel") is not None else
+                                         "; ex ante ohne das Risiko der Titelauswahl (nur Aufteilung, Sektoren, Duration)"
+                                         if m.get("te_ea") is not None else ""))
     as_lo, as_hi = ips.get("active_share_min"), ips.get("active_share_max")
     if m.get("active_share") is not None:
         add("SAA und Benchmark", "Wie aktiv die Titelauswahl gegenüber dem S&P 500 ist", "Active Share des Aktienteils",

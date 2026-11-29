@@ -487,7 +487,10 @@ def dossier(ctx, team: list[str], fred: dict, lade_kurse) -> bytes:
             zeilen.append([str(r["zeit"])[:10], r["name"], r["person"], A._zahl(kz.get("sharpe")),
                            A._pct(kz.get("rendite"), 1, True), A._pct(kz.get("vola")), A._zahl(kz.get("beta")),
                            f"{kz.get('aktien', '-')} / {kz.get('treasuries', '-')} / {kz.get('cash', '-')}", r["notiz"]])
-        _tabelle(pdf, ["Datum", "Name", "Von", "Sharpe", "Rendite p.a.", "Vola", "Beta", "A / T / C %", "Notiz"], zeilen,
+        _text(pdf, "Sharpe und Rendite = Backtest: heutige Titel und Gewichte rückwirkend gehalten (Look-ahead- und "
+                   "Survivorship-Bias), keine Erwartung. Die Erwartung steht in der Analyse unter «Erwartung (vorausschauend)».",
+              gross=7, farbe=MUTED)
+        _tabelle(pdf, ["Datum", "Name", "Von", "Sharpe (Backt.)", "Rendite (Backt.)", "Vola", "Beta", "A / T / C %", "Notiz"], zeilen,
                  (16, 34, 14, 13, 17, 12, 11, 20, 41), gross=7)
 
     # 8 Risiken
@@ -500,7 +503,8 @@ def dossier(ctx, team: list[str], fred: dict, lade_kurse) -> bytes:
     _titel(pdf, "Methodik und Quellen")
     _text(pdf, "Makrodaten: FRED (Federal Reserve Bank of St. Louis); Kurse: Yahoo Finance (dividendenbereinigt); Sektoren: GICS. "
                "Kennzahlen annualisiert mit 252 Handelstagen; Sharpe Ratio mit dem 13-Wochen-T-Bill-Satz als risikofreiem Zins; "
-               "VaR historisch (95 %, 1 Tag). Analysen von Vorauswahlen beruhen auf vergangenen Kursen und sind keine Prognose. "
+               "VaR historisch (95 %, 1 Tag). Analysen von Vorauswahlen beruhen auf vergangenen Kursen mit heutigen Gewichten "
+               "(Backtest, Look-ahead-Bias) und sind keine Prognose. "
                "Makroanalyse des Teams: " + ic.QUELLEN, gross=7.5, farbe=MUTED)
     return bytes(pdf.output())
 

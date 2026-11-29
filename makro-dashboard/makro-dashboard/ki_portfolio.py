@@ -358,9 +358,9 @@ def material(ctx, qid: str, fred: dict, lade_kurse) -> dict | None:
         return None
     fuell = A.offenes_budget(pos, cash, q["kapital"], q["pct"]) if q["pct"] else {}
     fuell = {t: w for t, w in fuell.items() if t in hist}
-    erg = A.rechne(pos, cash, total, hist, ctx.alloc["neutral"], fuell)
     info = {t: P.ticker_info(t) for t in pos.loc[pos["klasse"] == "Aktie", "ticker"]}
     sektor_von = {t: (i.get("sektor") or "Unbekannt") for t, i in info.items()}
+    erg = A.rechne(pos, cash, total, hist, ctx.alloc["neutral"], fuell, sektor_von)
     try:
         import sektor_news_seite as SNS
 
@@ -412,7 +412,10 @@ def material(ctx, qid: str, fred: dict, lade_kurse) -> dict | None:
         k = erg["k"]
         sp = [("Portfolio", k.get("Vorauswahl", {})), ("Nur Aktienteil", k.get("Aktienteil", {})),
               ("Benchmark 50/50 (Dozent)", k.get(A.BENCH, {})), ("Neutral (IPS)", k.get("Neutral (IPS)", {})), ("S&P 500", k.get("S&P 500", {}))]
-        zeilen = ["| Kennzahl (1 Jahr, Tagesdaten) | " + " | ".join(n for n, _ in sp) + " |", "|---|" + "---|" * len(sp)]
+        zeilen = ["Achtung: Backtest mit den HEUTIGEN Titeln und Gewichten über das letzte Jahr. Risikozahlen (Vola, Drawdown, Beta, "
+                  "VaR, Tracking Error) sind brauchbar; Rendite, Sharpe, Mehrrendite und Information Ratio enthalten Look-ahead- und "
+                  "Survivorship-Bias (Titel mit dem Wissen von heute gewählt) – nicht als Erwartung oder Leistungsnachweis verwenden.",
+                  "| Kennzahl (Backtest, 1 Jahr, Tagesdaten) | " + " | ".join(n for n, _ in sp) + " |", "|---|" + "---|" * len(sp)]
         for key, name, d in (("rendite", "Rendite p.a. %", 1), ("vola", "Volatilität p.a. %", 1), ("sharpe", "Sharpe", 2),
                              ("mdd", "Max. Drawdown %", 1), ("beta", "Beta zum S&P 500", 2), ("var95", "VaR 95 % 1 Tag %", 2),
                              ("cvar95", "CVaR 95 % 1 Tag %", 2)):
@@ -424,6 +427,20 @@ def material(ctx, qid: str, fred: dict, lade_kurse) -> dict | None:
                       f"{_f(kv.get('ir_bench'), 2)} · Active Share der Aktien gegen den S&P 500 der Benchmark {_f(ka_.get('active_share'), 1)} % "
                       f"(IPS {_f(ips.get('active_share_min'), 0)}–{_f(ips.get('active_share_max'), 0)} %), gesamt gegen 50/50/0 "
                       f"{_f(kv.get('active_share_ges'), 1)} %")
+        try:        # Erwartung (vorausschauend) aus den Szenarien des Teams (Update 21)
+            f_a_ = float((erg.get("fuell") or {}).get(A.SPX, 0.0))
+            f_t_ = float((erg.get("fuell") or {}).get(A.NEUTRAL_PROXY, 0.0)) if A.NEUTRAL_PROXY != A.SPX else 0.0
+            pg = A.prognose(ctx, erg, pos, total, cash, info, f_a_, f_t_)
+        except Exception:  # noqa: BLE001
+            pg = None
+        if pg:
+            zeilen.append(f"Erwartung (vorausschauend, Szenarien des Teams; Titelauswahl ohne eigene Renditeerwartung): erwartete "
+                          f"Rendite p.a. {_f(pg['e_pa'], 1)} % (Benchmark {_f(pg['bench']['e_pa'], 1)} %), bis Saisonende "
+                          f"{_f(pg['e3'], 2)} %, Volatilität ex ante {_f(pg['vola'], 1)} %, Sharpe ex ante {_f(pg['sharpe'], 2)} "
+                          f"(Benchmark {_f(pg['bench']['sharpe'], 2)}), erwartete Mehrrendite {_f(pg['akt_pa'], 2)} Pp. p.a., "
+                          f"Tracking Error ex ante {_f(pg['te'], 2)} % (davon Titelauswahl {_f(pg['te_sel'], 2)} %), "
+                          f"Information Ratio ex ante {_f(pg['ir'], 2)}, Wahrscheinlichkeit Benchmark bis Saisonende zu schlagen "
+                          f"≈ {_f(pg['p_besser'], 0)} %")
         try:
             import benchmark as BM
 

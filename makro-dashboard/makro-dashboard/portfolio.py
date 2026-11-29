@@ -479,10 +479,11 @@ def _performance(ctx, tx, kurse, fred, kapital, lade_kurse):
         return
     tick = sorted({A._txt(t).strip().upper() for t in vor[0]["Ticker"] if A._txt(t).strip()})
     prox = sorted({A.PROXY[A._txt(b)][0] for b in vor[1]["Laufzeit"] if A._txt(b) in A.PROXY})
-    hist, _, _ = A.lade_historie(tuple(tick + prox + [A.SPX, A.NEUTRAL_PROXY, A.RF_TICKER]), 1)
+    hist, _, _ = A.lade_historie(tuple(tick + prox + [A.SPX, A.NEUTRAL_PROXY, A.RF_TICKER] + A.SEKTOR_ETFS), 1)
     letzte = {t: float(s.iloc[-1]) for t, s in hist.items()}
     pos, cash, total, _ = A.zusammenstellen(vor[0], vor[1], vor[2], vor[3], False, letzte)
-    erg = A.rechne(pos, cash, total, hist, ctx.alloc["neutral"]) if total > 0 and len(pos) else None
+    sek_von = {t: ticker_info(t).get("sektor") for t in pos.loc[pos["klasse"] == "Aktie", "ticker"]} if len(pos) else {}
+    erg = A.rechne(pos, cash, total, hist, ctx.alloc["neutral"], sektor_von=sek_von) if total > 0 and len(pos) else None
     if erg is None:
         st.caption("Für die Risikoanalyse fehlen Kursdaten.")
         return
@@ -490,8 +491,8 @@ def _performance(ctx, tx, kurse, fred, kapital, lade_kurse):
     top = erg["beitrag"].sort_values(ascending=False).head(3)
     ui.kopf_kpis([
         ("VaR 95 % · 1 Tag", f"{ui.de(kv.get('var95', 0) / 100 * total, 0)} USD", f"CVaR {ui.de(kv.get('cvar95', 0) / 100 * total, 0)} USD"),
-        ("Volatilität p.a. (ex ante)", A._pct(kv.get("vola")), f"neutral {A._pct(erg['k']['Neutral (IPS)'].get('vola'))}"),
-        ("Beta zum S&P 500", A._zahl(kv.get("beta")), f"Sharpe 12 Mt. {A._zahl(kv.get('sharpe'))}"),
+        ("Volatilität p.a. (heutige Gewichte, 12 Mt.)", A._pct(kv.get("vola")), f"neutral {A._pct(erg['k']['Neutral (IPS)'].get('vola'))}"),
+        ("Beta zum S&P 500", A._zahl(kv.get("beta")), f"Sharpe 12 Mt. (Backtest) {A._zahl(kv.get('sharpe'))}"),
         ("Grösste Risikotreiber", ", ".join(A.PROXY_NAME.get(t, t) for t in top.index[:2]),
          " · ".join(f"{A.PROXY_NAME.get(t, t)} {ui.de(v, 0)} %" for t, v in top.items())),
     ])

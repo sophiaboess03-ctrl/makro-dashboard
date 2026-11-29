@@ -648,15 +648,16 @@ def vergleich(ctx, B: dict, pl: dict, Z: dict) -> dict:
     out = {}
     tick = sorted(set(df.loc[df["klasse"] == "Aktie", "ticker"]))
     proxies = sorted({v[0] for v in A.PROXY.values()})
-    hist, _, _ = A.lade_historie(tuple(tick + proxies + [A.SPX, A.NEUTRAL_PROXY, A.RF_TICKER]), 1)
+    hist, _, _ = A.lade_historie(tuple(tick + proxies + [A.SPX, A.NEUTRAL_PROXY, A.RF_TICKER] + A.SEKTOR_ETFS), 1)
     info = {t: {**P.ticker_info(t), "sektor": s} for t, s in zip(df["ticker"], df["sektor"]) if s != "Treasury"}
+    sektor_von = {t: i_.get("sektor") for t, i_ in info.items()}
     sa = SK.lade_allokation(ctx.tabellen.get("sektor_allokation"))["sektoren"]
     for name, sp, cash in (("vorher", "ist_menge", B["cash"]), ("nachher", "ziel_menge", pl["cash_nach"])):
         pos = _pos_analyse(df, sp)
         d_ = df[df["klasse"] == "Treasury"].copy()
         d_["w"] = d_[sp] * d_["kurs"] / 100
         dur = float((d_["w"] * d_["duration"]).sum() / d_["w"].sum()) if len(d_) and d_["w"].sum() else None
-        erg = A.rechne(pos, cash, total, hist, ctx.alloc["neutral"]) if len(pos) else None
+        erg = A.rechne(pos, cash, total, hist, ctx.alloc["neutral"], sektor_von=sektor_von) if len(pos) else None
         m = IA.messwerte_portfolio(ctx, erg, pos, total, cash, info, duration=dur) if erg else {}
         gap = IA.gap_analyse(ctx.ips, {**ctx.alloc, "aktien": Z["aktien"], "anleihen": Z["anleihen"], "cash": Z["cash"]}, m) if m else []
         a_ = df[(df["klasse"] == "Aktie") & (df[sp] > 0)]

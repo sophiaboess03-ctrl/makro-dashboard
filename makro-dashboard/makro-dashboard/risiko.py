@@ -92,6 +92,7 @@ def _berechne(defs_json, p_json, sig_json, cpi_json, bond_json, taktik_json, kur
         e3=float(d["r_p_3m"].mean()), s3=float(d["r_p_3m"].std()), e3_b=float(d["r_b_3m"].mean()),
         var95_3=float(-d["r_p_3m"].quantile(0.05)), es95_3=float(-d.loc[d["r_p_3m"] <= d["r_p_3m"].quantile(0.05), "r_p_3m"].mean()),
         akt3_q05=float(d["aktiv_3m"].quantile(0.05)), akt3=float(d["aktiv_3m"].mean()),
+        s_akt3=float(d["aktiv_3m"].std()), p_besser3=float((d["aktiv_3m"] > 0).mean() * 100),
         beitrag=beitrag, te_teil={k: float(d[k].std() * np.sqrt(12)) for k in TEILE},
         e_teil={k: float(d[k].mean()) for k in TEILE},
         szen={s: dict(r_p=float(g["r_p_3m"].mean()), r_b=float(g["r_b_3m"].mean()), aktiv=float(g["aktiv_3m"].mean()),

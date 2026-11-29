@@ -3,6 +3,11 @@
 Methodik (auch in der App erklärt):
 - Tagesschlusskurse von Yahoo Finance, dividendenbereinigt (Total Return).
 - Konstante Gewichte (tägliches Rebalancing), annualisiert mit 252 Handelstagen.
+- Backtest vs. Erwartung (Update 21): Alle Kennzahlen aus der Kursgeschichte sind ein Backtest mit den HEUTIGEN Titeln und
+  Gewichten. Risikozahlen (Vola, Drawdown, Beta, TE, VaR) taugen als Schätzung; Rendite, Sharpe, IR, Alpha usw. enthalten
+  Look-ahead- und Survivorship-Bias und sind darum als «(Backtest)» beschriftet. Daneben steht die vorausschauende Erwartung
+  (`prognose`): Szenario-Simulation des Dashboards (risiko.berechne) für Aufteilung, Sektoren und Duration, Titelauswahl ohne
+  eigene Renditeerwartung, ihr Risiko (TE gegen die Sektor-ETFs) aus der Historie.
 - Risikofreier Zins: 13-Wochen-T-Bill (^IRX), Ersatzwert 4 %.
 - Treasuries über liquide ETFs je Laufzeitband (Näherung). Cash verzinst wie in der Simulation mit SOFR − 0,5 % (Update 12;
   vor dem Start der SOFR-Reihe 13-Wochen-T-Bill − 0,5 %). Sharpe Ratio weiterhin gegen den T-Bill.
@@ -83,6 +88,7 @@ def cash_rendite(index: pd.DatetimeIndex, rf: pd.Series) -> pd.Series:
         satz = ersatz
     return satz / 100 * 365 / CZ.TAGE_BASIS / TAGE
 KLUMPEN = 10.0          # % des Gesamtportfolios je Einzeltitel
+SEKTOR_ETFS = sorted(set(C.SEKTOR_ETF.values()))   # für das Risiko der Titelauswahl (titelrisiko)
 BENCH = "Benchmark (50/50)"
 BENCH_FARBE = "#B93A32"       # wie auf der Seite Portfolio   # Strategie des Dozenten: 50 % S&P 500 (SPY) / 50 % Treasuries (Treasury-ETF der Einstellungen)
 
@@ -195,10 +201,13 @@ def kennzahlen(r: pd.Series, rf: pd.Series, bm: pd.Series | None = None) -> dict
         cvar95=float(-r[r <= q5].mean()) * 100,
         var99=float(-q1) * 100,
         rf=float(rf.mean() * TAGE) * 100,
-        tage=n,
+        tage=n, jahre=n / TAGE,
         von=r.index[0], bis=r.index[-1],
     )
     out["calmar"] = out["rendite"] / abs(out["mdd"]) if out["mdd"] < 0 else np.nan
+    # Standardfehler der Sharpe Ratio (Lo 2002, iid): wie unsicher ist die Zahl bei dieser Datenlänge?
+    if not math.isnan(out["sharpe"]):
+        out["sharpe_se"] = math.sqrt((1 + 0.5 * out["sharpe"] ** 2) / (n / TAGE))
     if bm is not None:
         b = bm.reindex(r.index).dropna()
         rr = r.reindex(b.index)
@@ -209,7 +218,8 @@ def kennzahlen(r: pd.Series, rf: pd.Series, bm: pd.Series | None = None) -> dict
             te = float(akt.std(ddof=1) * math.sqrt(TAGE))
             out.update(beta=beta, alpha=float(((rr - rfb).mean() - beta * (b - rfb).mean()) * TAGE) * 100,
                        te=te * 100, ir=float(akt.mean() * TAGE / te) if te > 0 else np.nan,
-                       korr=float(np.corrcoef(rr, b)[0, 1]))
+                       korr=float(np.corrcoef(rr, b)[0, 1]),
+                       treynor=float((rr - rfb).mean() * TAGE / beta) * 100 if abs(beta) > 0.05 else np.nan)
     return out
 
 
@@ -340,6 +350,94 @@ def vs_benchmark(r: pd.Series, r_b: pd.Series, k_r: dict, k_b: dict) -> dict:
     if len(akt) >= 20 and akt.std() > 1e-12:
         te = float(akt.std(ddof=1) * math.sqrt(TAGE))
         out.update(te_bench=te * 100, ir_bench=float(akt.mean() * TAGE / te))
+        # t-Wert der Mehrrendite = IR × √Jahre: ab etwa 2 wäre sie statistisch von Glück unterscheidbar
+        out["t_bench"] = out["ir_bench"] * math.sqrt(len(akt) / TAGE)
+    # M²-Vorsprung (Modigliani): Portfolio auf die Volatilität der Benchmark gehebelt, minus Benchmark
+    if k_r.get("sharpe") is not None and k_b.get("sharpe") is not None and k_b.get("vola"):
+        if not (math.isnan(k_r["sharpe"]) or math.isnan(k_b["sharpe"])):
+            out["m2_bench"] = float((k_r["sharpe"] - k_b["sharpe"]) * k_b["vola"])
+    # Up-/Down-Capture (Tagesrenditen) und Trefferquote (Monate) gegenüber der Benchmark
+    rb = r_b.reindex(r.index)
+    ok = rb.notna() & r.notna()
+    rr_, rb_ = r[ok], rb[ok]
+    if len(rb_) >= 20:
+        up, dn = rb_ > 0, rb_ < 0
+        if up.sum() >= 5 and rb_[up].mean() != 0:
+            out["up_capture"] = float(rr_[up].mean() / rb_[up].mean() * 100)
+        if dn.sum() >= 5 and rb_[dn].mean() != 0:
+            out["down_capture"] = float(rr_[dn].mean() / rb_[dn].mean() * 100)
+        mon = pd.DataFrame({"p": (1 + rr_).resample("ME").prod() - 1, "b": (1 + rb_).resample("ME").prod() - 1})
+        tage_m = rr_.resample("ME").count()
+        mon = mon[tage_m >= 15]          # nur (fast) volle Monate
+        if len(mon) >= 3:
+            out["treffer_m"] = float((mon["p"] > mon["b"]).mean() * 100)
+            out["treffer_n"] = (int((mon["p"] > mon["b"]).sum()), int(len(mon)))
+    return out
+
+
+def titelrisiko(hist: dict, gew_a: dict[str, float], sektor_von: dict[str, str]) -> dict | None:
+    """Risiko der Titelauswahl: Schwankung des Aktienteils gegenüber denselben Sektorgewichten in den SPDR-Sektor-ETFs
+    (r_titel − r_Sektor-ETF, gewichtet). Diesen Teil kennt die Szenario-Simulation nicht (sie rechnet nur mit Sektoren).
+    gew_a = Gewichte im Aktienteil (Summe 1). None, wenn weniger als die Hälfte des Aktienteils einen Sektor-ETF hat."""
+    paare = {t: C.SEKTOR_ETF.get(sektor_von.get(t) or "") for t in gew_a}
+    paare = {t: e for t, e in paare.items() if e and e in hist and t in hist and gew_a.get(t, 0) > 0}
+    abdeckung = sum(gew_a[t] for t in paare)
+    if not paare or abdeckung < 0.5:
+        return None
+    namen = sorted(set(paare) | set(paare.values()))
+    px = pd.concat({t: hist[t] for t in namen}, axis=1).sort_index()
+    start = max(hist[t].index.min() for t in namen)
+    px = px[px.index >= start].ffill().dropna()
+    R = px.pct_change().dropna(how="all").fillna(0.0)
+    if len(R) < 60:
+        return None
+    w = pd.Series({t: gew_a[t] for t in paare}) / abdeckung
+    r_sel = sum(w[t] * (R[t] - R[e]) for t, e in paare.items())
+    return dict(te=float(r_sel.std(ddof=1) * math.sqrt(TAGE) * 100), abdeckung=abdeckung * 100, n=len(paare), tage=len(R),
+                von=R.index[0], bis=R.index[-1])
+
+
+def _phi(x: float) -> float:
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def prognose(ctx, erg: dict, pos: pd.DataFrame, total: float, cash: float, info: dict, f_a: float = 0.0, f_t: float = 0.0,
+             duration: float | None = None) -> dict | None:
+    """Vorausschauende Kennzahlen (ex ante) zum Backtest: Szenario-Simulation des Dashboards (Seite Szenarien, gewichtet mit
+    euren Wahrscheinlichkeiten) für Aufteilung, Sektoren und Duration dieses Portfolios (ips_abgleich.ex_ante →
+    risiko.berechne). Die Titelauswahl hat keine eigene Renditeerwartung (0), ihr Risiko kommt aus `titelrisiko` und wird
+    unabhängig dazugezählt: TE² = TE²(Makro, Sektoren, Duration) + (Aktienquote × TE Titelauswahl)².
+    Rendite p.a. = Monatserwartung × 12; «3 Mt.» = bis Saisonende. Sharpe ex ante gegen den heutigen 13-Wochen-T-Bill."""
+    try:
+        import ips_abgleich as IA
+
+        m = IA.messwerte_portfolio(ctx, erg, pos, total, cash, info, f_a, f_t, duration=duration)
+    except Exception:  # noqa: BLE001
+        return None
+    r = m.get("_ea")
+    if not r:
+        return None
+    rf_s = erg.get("rf")
+    rf = float(rf_s.iloc[-5:].mean() * TAGE * 100) if rf_s is not None and len(rf_s) else RF_ERSATZ * 100
+    ak_inv = float(pos.loc[pos["klasse"] == "Aktie", "wert"].sum()) / total if total and len(pos) else 0.0
+    sel = erg.get("titel")
+    te_sel = ak_inv * sel["te"] if sel else 0.0          # Pp. Tracking Error des Gesamtportfolios aus der Titelauswahl
+    vola = math.sqrt(r["vola"] ** 2 + te_sel ** 2)
+    te = math.sqrt(r["te"] ** 2 + te_sel ** 2)
+    e_pa, e_b_pa, akt_pa = r["e_p"] * 12, r["e_b"] * 12, r["e_akt"] * 12
+    s_akt3 = math.sqrt(float(r.get("s_akt3") or r["te"] / 2) ** 2 + te_sel ** 2 * 3 / 12)
+    out = dict(
+        e_pa=e_pa, e3=r["e3"], vola=vola, sharpe=(e_pa - rf) / vola if vola > 0 else None,
+        akt_pa=akt_pa, akt3=r["akt3"], te=te, ir=akt_pa / te if te > 0 else None, te_makro=r["te"], te_sel=te_sel,
+        sel=sel, rf=rf, s3=math.sqrt(r["s3"] ** 2 + te_sel ** 2 * 3 / 12),
+        p_besser=_phi(r["akt3"] / s_akt3) * 100 if s_akt3 > 0 else None,
+        p_verlust3=_phi(-r["e3"] / math.sqrt(r["s3"] ** 2 + te_sel ** 2 * 3 / 12)) * 100 if r["s3"] > 0 else None,
+        bench=dict(e_pa=e_b_pa, e3=r["e3_b"], vola=r["vola_b"], sharpe=(e_b_pa - rf) / r["vola_b"] if r["vola_b"] > 0 else None,
+                   akt_pa=0.0, akt3=0.0, te=0.0),
+        teile={k: v * 12 for k, v in (r.get("e_teil") or {}).items()},
+        aufteilung=(m["aktien_pct"], m["treas_pct"], m["cash_pct"]), duration=m.get("duration"),
+        szen={s: v for s, v in (r.get("szen") or {}).items()},
+    )
     return out
 
 
@@ -367,9 +465,11 @@ def active_share_alle(aktien_usd: dict, treas_usd: float, fuell: dict, cash_usd:
 
 
 def rechne(pos: pd.DataFrame, cash: float, total: float, hist: dict, neutral: dict,
-           fuell: dict[str, float] | None = None) -> dict | None:
+           fuell: dict[str, float] | None = None, sektor_von: dict[str, str] | None = None) -> dict | None:
     """Alle Kennzahlen für Vorauswahl, Aktienteil allein, neutrales IC-Portfolio und S&P 500 im gleichen Zeitfenster.
-    fuell = {ETF: USD} für noch nicht verteiltes Budget (wird statt Cash gerechnet)."""
+    fuell = {ETF: USD} für noch nicht verteiltes Budget (wird statt Cash gerechnet).
+    sektor_von = {Ticker: Sektor} → zusätzlich das Risiko der Titelauswahl gegen die Sektor-ETFs (für `prognose`; die
+    Sektor-ETFs müssen in hist sein)."""
     if total <= 0:
         return None
     gew = {t: float(w) / total for t, w in pos.groupby("ticker")["wert"].sum().items()} if len(pos) else {}
@@ -422,31 +522,45 @@ def rechne(pos: pd.DataFrame, cash: float, total: float, hist: dict, neutral: di
             einzel[t] = kennzahlen(R[t], rf, r_s)
             andere = r_p - R[t] * gew[t]
             einzel[t]["korr_rest"] = float(np.corrcoef(R[t], andere)[0, 1]) if andere.std() > 0 else np.nan
+    titel = titelrisiko(hist, gew_a, sektor_von) if sektor_von and gew_a else None
     return dict(R=R, rf=rf, r_p=r_p, r_n=r_n, r_s=r_s, r_a=r_a, r_b=r_b, k=k, as_=as_, einzel=einzel, gew=gew, gew_a=gew_a, cash=c, start=start,
+                titel=titel,
                 fuell=fuell, beitrag=risikobeitraege(R, gew), beitrag_a=risikobeitraege(R, gew_a) if gew_a else pd.Series(dtype=float))
 
 
 def _proj_box(v: np.ndarray, lo: np.ndarray, hi: np.ndarray, summe: float) -> np.ndarray:
-    """Projektion auf {lo ≤ w ≤ hi, Σw = summe} (Bisektion über die Verschiebung)."""
-    a, b = float((v - hi).min()) - 1.0, float((v - lo).max()) + 1.0
-    for _ in range(80):
-        m = (a + b) / 2
-        if np.clip(v - m, lo, hi).sum() > summe:
-            a = m
-        else:
-            b = m
-    return np.clip(v - (a + b) / 2, lo, hi)
+    """Projektion auf {lo ≤ w ≤ hi, Σw = summe}: Σ clip(v − m, lo, hi) ist stückweise linear und fallend in m – exakt über
+    die Knickstellen (v − hi, v − lo) statt Bisektion (Update 21, viel schneller)."""
+    if len(v) == 1:
+        return np.clip(np.array([summe]), lo, hi)
+    bp = np.unique(np.concatenate([v - hi, v - lo]))
+    f = np.clip(v[None, :] - bp[:, None], lo, hi).sum(axis=1)          # fallend
+    if summe >= f[0]:
+        return np.clip(v - bp[0], lo, hi)
+    if summe <= f[-1]:
+        return np.clip(v - bp[-1], lo, hi)
+    j = int(np.searchsorted(-f, -summe))                                  # f[j-1] > summe ≥ f[j]
+    m = bp[j - 1] + (f[j - 1] - summe) / (f[j - 1] - f[j]) * (bp[j] - bp[j - 1]) if f[j - 1] != f[j] else bp[j]
+    return np.clip(v - m, lo, hi)
 
 
 def optimieren(R: pd.DataFrame, rf: pd.Series, r_b: pd.Series | None, gew: dict, cash: float, fix: set | None = None,
                sektor_von: dict | None = None, deckel: float = 0.05, mindest: float = 0.0, sektor_halten: bool = True,
-               daempfung: float = 0.5, iterationen: int = 500) -> dict | None:
+               daempfung: float = 0.5, iterationen: int = 500, ziele: list[str] | None = None, grenzen: dict | None = None,
+               as_daten: dict | None = None, ex_ante: dict | None = None, as_ziel: float = 50.0,
+               beta_ziel: float = 1.0) -> dict | None:
     """Gewichte des Aktienteils optimieren (Update 16, ersetzt die Zufallssuche): Treasuries, Cash und Platzhalter bleiben fix,
     die Summe der Aktien bleibt gleich (mit «Sektorgewichte halten» auch die Summe je Sektor = Sektorallokation bleibt).
     Grenzen je Titel: mindest ≤ Gewicht ≤ deckel (Anteil am Gesamtportfolio). Ziele:
       max_sharpe – höchste Sharpe Ratio (Überschussrendite / ihre Schwankung)
       min_vola   – tiefste Volatilität des Gesamtportfolios
       max_ir     – höchste Information Ratio gegenüber der Benchmark 50/50
+    Ab Update 21 weitere Ziele (Liste `ziele`, siehe OPT_ZIELE): min_te, max_rendite, gleich (max. effektive Anzahl),
+    max_as / min_as / ziel_as (Active Share des Aktienteils gegen den S&P 500 der Benchmark), ziel_beta (Beta Aktienteil),
+    max_sharpe_ex (Sharpe mit den Szenario-Renditen je Titel statt der Vergangenheit, Risiko historisch).
+    grenzen = {"as": (lo, hi), "te": max, "vola": max, "beta": (lo, hi)} gelten als Nebenbedingungen für ALLE Ziele
+    (Straf-Verfahren mit steigendem Gewicht; ob sie erreicht wurden, steht in o["erfuellt"]).
+    as_daten = Ergebnis von `as_vorbereiten` (Benchmark-Gewichte je Emittent), ex_ante = {Ticker: Monatsrendite %, "_fest": %}.
     daempfung (0–1): erwartete Rendite je Titel = historische Rendite, zu diesem Anteil Richtung Durchschnitt aller Titel
     gezogen (gegen Zufallstreffer der Vergangenheit). Projizierter Gradientenanstieg – Sharpe/IR sind auf dieser Menge
     quasi-konkav, das Ergebnis ist also das globale Optimum unter den Grenzen."""
@@ -512,11 +626,11 @@ def optimieren(R: pd.DataFrame, rf: pd.Series, r_b: pd.Series | None, gew: dict,
             return -(v0 + 2 * float(c @ w) + float(w @ S @ w)), -2 * (c + S @ w)
         return f
 
-    def _maxi(f, start):
+    def _maxi(f, start, n_it=None):
         w = proj(start)
         val, g = f(w)
         eta = 0.02 * anteil
-        for _ in range(iterationen):
+        for _ in range(n_it or iterationen):
             d = g / (np.abs(g).max() + 1e-30)
             while True:
                 w_n = proj(w + eta * d)
@@ -533,12 +647,182 @@ def optimieren(R: pd.DataFrame, rf: pd.Series, r_b: pd.Series | None, gew: dict,
                 break
         return w
 
-    ziele = {"max_sharpe": _quoti(rfv), "min_vola": _minvar()}
+    # --- weitere Kennzahlen als Funktionen der Gewichte (Wert, Gradient), in natürlichen Einheiten -------------
+    wurzel = math.sqrt(TAGE)
+
+    def _vola():                            # Volatilität des Gesamtportfolios in % p.a.
+        v0 = float(y.var(ddof=1))
+        c = Xc.T @ (y - y.mean()) / (len(y) - 1)
+
+        def f(w):
+            v = max(v0 + 2 * float(c @ w) + float(w @ S @ w), 1e-18)
+            sd = math.sqrt(v * TAGE) * 100
+            return sd, (2 * (c + S @ w)) * TAGE * 100 ** 2 / (2 * sd)
+        return f
+
+    def _te():                              # Tracking Error gegen die Benchmark 50/50 in % p.a.
+        e = y - rbv
+        v0 = float(e.var(ddof=1))
+        c = Xc.T @ (e - e.mean()) / (len(e) - 1)
+
+        def f(w):
+            v = max(v0 + 2 * float(c @ w) + float(w @ S @ w), 1e-18)
+            sd = math.sqrt(v * TAGE) * 100
+            return sd, (2 * (c + S @ w)) * TAGE * 100 ** 2 / (2 * sd)
+        return f
+
+    spy = R[SPX].to_numpy() if SPX in R.columns else None
+    cb = (Xc.T @ (spy - spy.mean()) / (len(spy) - 1)) / float(spy.var(ddof=1)) if spy is not None and spy.var() > 0 else None
+
+    def _beta():                            # Beta des Aktienteils (nur die optimierten Titel) zum S&P 500 – linear
+        return lambda w: (float(cb @ w) / anteil, cb / anteil)
+
+    def _as():                              # Active Share des Aktienteils in % (glatte Betragsfunktion)
+        M, b_e, konst = as_daten["M"], as_daten["b"], as_daten["konst"]
+
+        def f(w):
+            d = M @ w / anteil - b_e
+            a = np.sqrt(d ** 2 + 1e-10)
+            return 50 * (float(a.sum()) + konst), 50 * (M.T @ (d / a)) / anteil
+        return f
+
+    def _eff():                             # effektive Anzahl Titel 1 / Σ p²
+        def f(w):
+            p_ = w / anteil
+            q = float(p_ @ p_)
+            return 1 / q, -2 * p_ / q ** 2 / anteil
+        return f
+
+    def _quoti_ex():                        # Sharpe ex ante: Szenario-Renditen je Titel, Risiko aus der Kursgeschichte
+        mu_e = np.array([float(ex_ante.get(t, 0.0)) for t in aktien]) / 100 / 21          # Monat % → Tag
+        m0 = float(ex_ante.get("_fest", 0.0)) / 100 / 21 - float(rfv[-5:].mean())
+        v0 = float(y.var(ddof=1))
+        c = Xc.T @ (y - y.mean()) / (len(y) - 1)
+
+        def f(w):
+            m = m0 + float(mu_e @ w)
+            v = max(v0 + 2 * float(c @ w) + float(w @ S @ w), 1e-18)
+            sd = math.sqrt(v)
+            return m / sd * wurzel, (mu_e / sd - m * (c + S @ w) / sd ** 3) * wurzel
+        return f
+
+    def _neg(f):
+        def g(w):
+            v, d = f(w)
+            return -v, -d
+        return g
+
+    def _ziel(f, t, skala):                 # möglichst nahe an t: −|Wert − t| (glatt)
+        def g(w):
+            v, d = f(w)
+            a = math.sqrt((v - t) ** 2 + (0.01 * skala) ** 2)
+            return -a / skala, -(v - t) / a * d / skala
+        return g
+
+    def _skal(f, k):
+        def g(w):
+            v, d = f(w)
+            return v * k, d * k
+        return g
+
+    hat_as = as_daten is not None
+    fabrik = {"max_sharpe": lambda: _skal(_quoti(rfv), wurzel), "min_vola": lambda: _neg(_vola()),
+              "max_rendite": lambda: (lambda w: (float(mu_s @ w) * TAGE * 100, mu_s * TAGE * 100)),
+              "gleich": _eff, "ziel_beta": lambda: _ziel(_beta(), beta_ziel, 0.1)}
     if rbv is not None:
-        ziele["max_ir"] = _quoti(rbv)
-    erg = {k: dict(zip(aktien, _maxi(f, w0))) for k, f in ziele.items()}
+        fabrik.update(max_ir=lambda: _skal(_quoti(rbv), wurzel), min_te=lambda: _neg(_te()))
+    if hat_as:
+        fabrik.update(max_as=_as, min_as=lambda: _neg(_as()), ziel_as=lambda: _ziel(_as(), as_ziel, 1.0))
+    if ex_ante:
+        fabrik["max_sharpe_ex"] = _quoti_ex
+    # Nebenbedingungen g(w) ≤ 0, je in Einheiten (Active Share Pp., TE/Vola 0,1 %, Beta 0,01)
+    gr = grenzen or {}
+    nb = []
+    if hat_as and gr.get("as"):
+        lo_, hi_ = gr["as"]
+        f_as = _as()
+        nb += [("Active Share ≥ " + ui.de(lo_, 0) + " %", lambda w, f=f_as, lo_=lo_: (lambda v, d: (lo_ - v, -d))(*f(w)), 1.0),
+               ("Active Share ≤ " + ui.de(hi_, 0) + " %", lambda w, f=f_as, hi_=hi_: (lambda v, d: (v - hi_, d))(*f(w)), 1.0)]
+    if rbv is not None and gr.get("te"):
+        f_te, m_ = _te(), float(gr["te"])
+        nb.append((f"Tracking Error ≤ {ui.de(m_, 1)} %", lambda w, f=f_te, m_=m_: (lambda v, d: (v - m_, d))(*f(w)), 0.1))
+    if gr.get("vola"):
+        f_v, m_ = _vola(), float(gr["vola"])
+        nb.append((f"Volatilität ≤ {ui.de(m_, 1)} %", lambda w, f=f_v, m_=m_: (lambda v, d: (v - m_, d))(*f(w)), 0.1))
+    if cb is not None and gr.get("beta"):
+        lo_, hi_ = gr["beta"]
+        f_b = _beta()
+        nb += [(f"Beta Aktienteil ≥ {ui.de(lo_, 2)}", lambda w, f=f_b, lo_=lo_: (lambda v, d: (lo_ - v, -d))(*f(w)), 0.01),
+               (f"Beta Aktienteil ≤ {ui.de(hi_, 2)}", lambda w, f=f_b, hi_=hi_: (lambda v, d: (v - hi_, d))(*f(w)), 0.01)]
+
+    def _mit_strafe(f, mu_):
+        def g(w):
+            v, d = f(w)
+            for _, gk, e in nb:
+                x, dx = gk(w)
+                if x > 0:
+                    v -= mu_ * (x / e) ** 2
+                    d = d - mu_ * 2 * (x / e) / e * dx
+            return v, d
+        return g
+
+    # Nicht erreichbare Grenzen (z. B. Active Share ≤ 80 % mit wenigen kleinen Titeln) würden jedes Ziel überdecken: alle
+    # Vorschläge lägen auf demselben Extrempunkt. Darum zuerst je Grenze prüfen, ob sie erreichbar ist; wenn nicht, wird sie
+    # weggelassen (Hinweis mit dem bestmöglichen Wert) und nur noch angezeigt.
+    gelockert = {}
+    nb_orig = list(nb)
+    for n_, gk, e in nb_orig:
+        if float(gk(w0)[0]) <= 0:
+            continue
+        bestes = float(gk(_maxi(_neg(gk), w0, 200))[0])
+        if bestes > 0.05 * e:
+            gelockert[n_] = bestes
+    nb = [x for x in nb_orig if x[0] not in gelockert]
+
+    def _loese(f):
+        w = _maxi(f, w0) if not nb else w0
+        if nb:
+            for mu_ in (10.0, 1e3, 1e5):
+                w = _maxi(_mit_strafe(f, mu_), w, 250)
+        return w
+
+    def _pruefe(w):
+        return [(n_, float(gk(w)[0]) <= 0.05 * e) for n_, gk, e in nb_orig]
+
+    wahl = [z for z in (ziele or ["max_sharpe", "min_vola", "max_ir"]) if z in fabrik]
+    erg, erfuellt = {}, {}
+    for k in wahl:
+        w_ = _loese(fabrik[k]())
+        erg[k] = dict(zip(aktien, w_))
+        erfuellt[k] = _pruefe(w_)
+    erfuellt["heute"] = _pruefe(w0)
     return dict(aktien=aktien, anteil=anteil, fest=fest, deckel=deckel, mindest=mindest, gruppen={g: [aktien[i] for i in idx]
-                for g, idx in gruppen.items()}, hinweise=hinweise, daempfung=daempfung, **erg)
+                for g, idx in gruppen.items()}, hinweise=hinweise, daempfung=daempfung, ziele=wahl, erfuellt=erfuellt,
+                nebenbedingungen=[n_ for n_, _, _ in nb], gelockert=gelockert, **erg)
+
+
+def as_vorbereiten(aktien: list[str], basis: str = "gueltig") -> dict | None:
+    """Benchmark-Gewichte für den Active Share im Optimierer: Matrix Emittent × Titel (Aktienklassen derselben Firma zählen
+    zusammen, wie benchmark.active_share), Benchmark-Gewicht je gehaltenem Emittent und der feste Teil der nicht gehaltenen."""
+    try:
+        import benchmark as BM
+
+        if BM.aktuell() is None:
+            return None
+        bm = BM.gewichte(basis)
+        _, _, emit = BM.infos()
+    except Exception:  # noqa: BLE001
+        return None
+    key = lambda t: emit.get(t, t)  # noqa: E731
+    k_titel = [key(BM.norm_ticker(t)) for t in aktien]
+    emittenten = sorted(set(k_titel))
+    pos_ = {e: i for i, e in enumerate(emittenten)}
+    M = np.zeros((len(emittenten), len(aktien)))
+    for j, e in enumerate(k_titel):
+        M[pos_[e], j] = 1.0
+    bg = bm.groupby(key).sum()
+    b = np.array([float(bg.get(e, 0.0)) for e in emittenten])
+    return dict(M=M, b=b, konst=float(bg[~bg.index.isin(emittenten)].sum()))
 
 
 def pruefungen(pos: pd.DataFrame, cash: float, total: float, info: dict, alloc: dict) -> list[tuple[str, str]]:
@@ -590,15 +874,26 @@ ZEILEN = [  # (Schlüssel, Bezeichnung, Formatierer, Erklärung)
     ("rendite", "Rendite p.a.", lambda x: _pct(x, 1, True), "annualisiert, inkl. Dividenden"),
     ("vola", "Volatilität p.a.", _pct, "Schwankung der Tagesrenditen, annualisiert"),
     ("sharpe", "Sharpe Ratio", _zahl, "(Rendite − risikofreier Zins) / Volatilität"),
+    ("sharpe_se", "± Unsicherheit der Sharpe Ratio", lambda x: "–" if x is None or math.isnan(x) else f"± {ui.de(x, 2)}",
+     "1 Standardfehler bei dieser Datenlänge (Lo 2002) – bei 1 Jahr etwa ± 1: kleine Unterschiede sind Zufall"),
     ("sortino", "Sortino Ratio", _zahl, "wie Sharpe, aber nur Verlustschwankungen"),
     ("mdd", "Maximaler Drawdown", lambda x: _pct(x, 1), "grösster Verlust vom Höchststand"),
     ("calmar", "Calmar Ratio", _zahl, "Rendite p.a. / |Max. Drawdown|"),
+    ("treynor", "Treynor Ratio", lambda x: _pct(x, 1, True), "(Rendite − risikofreier Zins) / Beta zum S&P 500 – Rendite je Einheit Marktrisiko"),
     ("beta", "Beta zum S&P 500", _zahl, "1 = bewegt sich wie der Markt"),
     ("alpha", "Jensen-Alpha p.a.", lambda x: _pct(x, 1, True), "Überrendite nach Beta-Risiko"),
     ("korr", "Korrelation zum S&P 500", _zahl, ""),
     ("mehr_bench", "Mehrrendite vs. Benchmark p.a.", lambda x: _pp(x), "Rendite p.a. − Benchmark des Dozenten (50/50), in Prozentpunkten"),
     ("te_bench", "Tracking Error vs. Benchmark", _pct, "Schwankung der Renditedifferenz zur Benchmark 50/50 – IPS-Grenze «höchster TE»"),
-    ("ir_bench", "Information Ratio vs. Benchmark", _zahl, "Mehrrendite vs. Benchmark pro Einheit Tracking Error"),
+    ("ir_bench", "Information Ratio vs. Benchmark", _zahl, "Ø aktive Rendite p.a. / Tracking Error (arithmetisch, darum nicht genau "
+                                                           "Mehrrendite / TE)"),
+    ("t_bench", "t-Wert der Mehrrendite", _zahl, "IR × √Jahre – erst ab etwa 2 wäre die Mehrrendite mehr als Glück"),
+    ("m2_bench", "M²-Vorsprung vs. Benchmark", lambda x: _pp(x), "(Sharpe − Sharpe Benchmark) × Vola Benchmark: Mehrrendite bei gleichem "
+                                                                 "Risiko wie die Benchmark (Modigliani)"),
+    ("up_capture", "Up-Capture vs. Benchmark", lambda x: _pct(x, 0), "Ø Rendite an Tagen, an denen die Benchmark steigt, in % davon "
+                                                                     "(> 100 = steigt stärker mit)"),
+    ("down_capture", "Down-Capture vs. Benchmark", lambda x: _pct(x, 0), "dasselbe an fallenden Tagen (< 100 = fällt weniger mit)"),
+    ("treffer_m", "Trefferquote Monate vs. Benchmark", lambda x: _pct(x, 0), "Anteil der Monate mit mehr Rendite als die Benchmark"),
     ("active_share", "Active Share (Aktien)", lambda x: _pct(x, 1), "½ Σ |Titelgewicht − Gewicht im S&P 500 der Benchmark| – IPS-Band"),
     ("active_share_ges", "Active Share (gesamt)", lambda x: _pct(x, 1), "Aktien, Treasuries (als Block) und Cash gegen 50/50/0"),
     ("te_neutral", "Tracking Error vs. neutral", _pct, "Abweichung vom neutralen Portfolio (IPS)"),
@@ -609,17 +904,54 @@ ZEILEN = [  # (Schlüssel, Bezeichnung, Formatierer, Erklärung)
 ]
 
 
-def vergleichstabelle(k: dict) -> pd.DataFrame:
+# Kennzahlen, die von der vergangenen Rendite abhängen: im Backtest mit heutigen Titeln/Gewichten verzerrt (Look-ahead,
+# Survivorship) → als «(Backtest)» beschriften. Risikozahlen (Vola, Drawdown, Beta, TE, VaR) bleiben «historisch» brauchbar.
+BACKTEST = {"rendite", "gesamt", "sharpe", "sortino", "calmar", "treynor", "alpha", "mehr_bench", "ir_bench", "t_bench", "m2_bench",
+            "up_capture", "down_capture", "treffer_m", "ir_neutral"}
+BT = " (Backtest)"
+BACKTEST_TEXT = ("Backtest: heutige Titel und Gewichte rückwirkend gehalten (täglich auf die Gewichte zurückgesetzt). Risikozahlen "
+                 "(Volatilität, Drawdown, Beta, Tracking Error, VaR) sind als Schätzung brauchbar. Rendite, Sharpe, IR und alle "
+                 "Zahlen mit «(Backtest)» enthalten Look-ahead- und Survivorship-Bias – die Titel wurden mit dem Wissen von heute "
+                 "ausgewählt – und sind keine Erwartung. Die Erwartung steht unter «Erwartung (vorausschauend)».")
+EA_ZEILEN = [  # vorausschauend (prognose): (Schlüssel, Bezeichnung, Formatierer, Erklärung)
+    ("e_pa", "Erwartete Rendite p.a. (Szenarien)", lambda x: _pct(x, 1, True),
+     "Szenario-Simulation mit euren Wahrscheinlichkeiten: Monatserwartung × 12"),
+    ("e3", "Erwartete Rendite bis Saisonende (3 Mt.)", lambda x: _pct(x, 2, True), "gleiche Simulation, 3 Monate"),
+    ("vola", "Volatilität p.a. (ex ante)", _pct, "Streuung der Simulation inkl. Risiko der Titelauswahl"),
+    ("sharpe", "Sharpe Ratio (ex ante)", _zahl, "(erwartete Rendite − T-Bill heute) / Volatilität ex ante"),
+    ("akt_pa", "Erwartete Mehrrendite vs. Benchmark p.a.", lambda x: _pp(x, 2), "aus Aufteilung, Sektoren und Duration; Titelauswahl 0"),
+    ("te", "Tracking Error vs. Benchmark (ex ante)", _pct, "Szenarien (Aufteilung, Sektoren, Duration) + Titelauswahl (historisch)"),
+    ("ir", "Information Ratio vs. Benchmark (ex ante)", _zahl, "erwartete Mehrrendite p.a. / Tracking Error ex ante"),
+    ("p_besser", "Wahrscheinlichkeit, die Benchmark bis Saisonende zu schlagen", lambda x: _pct(x, 0), "Normalnäherung, 3 Monate"),
+]
+
+
+def zeile_name(key: str, name: str, backtest: bool) -> str:
+    return name + BT if backtest and key in BACKTEST else name
+
+
+def vergleichstabelle(k: dict, backtest: bool = False, prognose: dict | None = None) -> pd.DataFrame:
+    """Kennzahlen nebeneinander. backtest=True: heutige Gewichte rückwirkend → renditeabhängige Zeilen «(Backtest)».
+    prognose = {Spalte: Ergebnis von `prognose` (bzw. dessen «bench»)} → Zeilen «Erwartung (vorausschauend)» darunter."""
     spalten = list(k)
     zeilen = []
     for key, name, f, erkl in ZEILEN:
         if not any(key in k[s] for s in spalten):
             continue
-        z = {"Kennzahl": name}
+        z = {"Kennzahl": zeile_name(key, name, backtest)}
         for s in spalten:
             z[s] = f(k[s].get(key)) if key in k[s] else "–"
         z["Bedeutung"] = erkl
         zeilen.append(z)
+    if prognose:
+        zeilen.append({"Kennzahl": "— Erwartung (vorausschauend) —", **{s: "" for s in spalten}, "Bedeutung": ""})
+        for key, name, f, erkl in EA_ZEILEN:
+            z = {"Kennzahl": name}
+            for s in spalten:
+                v = (prognose.get(s) or {}).get(key)
+                z[s] = f(v) if v is not None else "–"
+            z["Bedeutung"] = erkl
+            zeilen.append(z)
     return pd.DataFrame(zeilen)
 
 
@@ -2012,7 +2344,8 @@ def portfolio_vorlage(tabellen: dict, fred: dict, lade_kurse) -> tuple[pd.DataFr
     cash = float(kapital + cash_delta + zinsen + CZ.zins_bis(tx, kapital, fred))
     wert = float(b["wert"].sum()) + cash if len(b) else cash
     return (pd.concat([a, _leer_aktien(2)], ignore_index=True).astype({"Ticker": "string", "Menge": "float64", "Betrag USD": "float64"}),
-            t.astype({"Laufzeit": "string", "Betrag USD": "float64"}),
+            t.assign(**{"Betrag USD": pd.to_numeric(t["Betrag USD"].astype(object).replace("", None), errors="coerce")})
+             .astype({"Laufzeit": "string", "Betrag USD": "float64"}),        # leere Treasury-Zeilen ("") → NaN statt Absturz
             max(0.0, cash), wert)
 
 
@@ -2420,12 +2753,13 @@ def _alle_portfolios(ctx, tab: dict):
                     n_t = None
                 zeilen.append({"Name": z["name"], "Angelegt": f"{z['erstellt_von']}, {_datum(z['erstellt'])}",
                                "Zuletzt": f"{z['person']}, {_datum(z['zeit'])}", "Vers.": int(z["versionen"]),
-                               "Titel": n_t, "Sharpe": _zahl(kz.get("sharpe")), "Rendite p.a.": _pct(kz.get("rendite"), 1, True),
+                               "Titel": n_t, "Sharpe" + BT: _zahl(kz.get("sharpe")), "Rendite p.a." + BT: _pct(kz.get("rendite"), 1, True),
                                "Vola": _pct(kz.get("vola")), "Vola Aktienteil": _pct(kz.get("vola_aktien")),
                                "A/T/C %": f"{kz.get('aktien', '–')} / {kz.get('treasuries', '–')} / {kz.get('cash', '–')}",
                                "Notiz": z["notiz"]})
             st.dataframe(pd.DataFrame(zeilen), hide_index=True, width="stretch")
-            st.caption("Kennzahlen = Stand der letzten Berechnung vor dem Speichern («–», wenn danach noch geändert wurde). "
+            st.caption("Kennzahlen = Stand der letzten Berechnung vor dem Speichern («–», wenn danach noch geändert wurde); "
+                       "Sharpe und Rendite als Backtest mit den heutigen Gewichten. "
                        "Aktuelle Werte nebeneinander: Ansicht «Portfolios vergleichen».")
         if len(weg):
             st.markdown("**Papierkorb**")
@@ -2537,7 +2871,7 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
                  for b, f, n in zip(d["treas"]["Laufzeit"], d["treas"].get("Fälligkeit", [None] * len(d["treas"])),
                                     d["treas"].get("Bezeichnung", [""] * len(d["treas"])))]
         ticker |= {PROXY[b][0] for b in bands if b in PROXY}
-    hist, fehlt, zeit = lade_historie(tuple(sorted(ticker | {SPX, NEUTRAL_PROXY, RF_TICKER})), int(vg["jahre"]))
+    hist, fehlt, zeit = lade_historie(tuple(sorted(ticker | {SPX, NEUTRAL_PROXY, RF_TICKER} | set(SEKTOR_ETFS))), int(vg["jahre"]))
     if SPX not in hist:
         st.error("Kursdaten von Yahoo Finance sind gerade nicht erreichbar. Bitte in einer Minute nochmals versuchen.")
         return
@@ -2565,9 +2899,11 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
     benutzt = {SPX, NEUTRAL_PROXY} | {t for r in roh.values() for t in list(r["pos"]["ticker"]) + list(r["fuell"])}
     start = max(hist[t].index.min() for t in benutzt if t in hist)
     hist_c = {t: (s[s.index >= start] if t != RF_TICKER else s) for t, s in hist.items()}
+    info_all = {t: P.ticker_info(t) for r in roh.values() for t in r["pos"].loc[r["pos"]["klasse"] == "Aktie", "ticker"]}
+    sektor_von = {t: (i_ or {}).get("sektor") for t, i_ in info_all.items()}
     erg = {}
     for i, r in roh.items():
-        e_ = rechne(r["pos"], r["cash"], r["total"], hist_c, ctx.alloc["neutral"], r["fuell"])
+        e_ = rechne(r["pos"], r["cash"], r["total"], hist_c, ctx.alloc["neutral"], r["fuell"], sektor_von)
         if e_ is not None:
             erg[i] = e_
     if not erg:
@@ -2598,7 +2934,6 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
 
     # --- Regeln & Sektoren je Portfolio ---------------------------------------------
     sa = SK.lade_allokation(tab.get("sektor_allokation"))["sektoren"]
-    info_all = {t: P.ticker_info(t) for r in roh.values() for t in r["pos"].loc[r["pos"]["klasse"] == "Aktie", "ticker"]}
     zusatz = {}
     for i in erg:
         r = roh[i]
@@ -2618,7 +2953,9 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
         dur = float(sum(PROXY[b][1] * w for b, w in zip(tr["band"], tr["wert"])) / tr_w) if tr_w else None
         zusatz[i] = dict(sek=sek_p, checks=checks, ak_w=ak_w, tr_w=tr_w, f_a=f_a, f_t=f_t, dur=dur, ak_df=ak_df,
                          cash_eff=max(0.0, cash - f_a - f_t), total=total, n=len(ak_pos),
-                         eff=eff_anzahl(ak_pos["wert"].astype(float)) if len(ak_pos) else 0.0)
+                         eff=eff_anzahl(ak_pos["wert"].astype(float)) if len(ak_pos) else 0.0,
+                         pg=prognose(ctx, erg[i], pos, cash=cash, total=total, info={t: info_all.get(t, {}) for t in ak_pos["ticker"]},
+                                     f_a=f_a, f_t=f_t))
 
     spalten = [vg["namen"][i] for i in erg]
     neutral_cols = [BENCH, "Neutral (IPS)", "S&P 500"]
@@ -2651,8 +2988,16 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
         werte = {i: f(erg[i]["k"]["Vorauswahl"].get(key)) for i in erg if key in erg[i]["k"]["Vorauswahl"]}
         if not werte:
             continue
-        zeilen.append(_z(name, werte, erkl, {c: f(k0[c].get(key)) if key in k0.get(c, {}) else "–" for c in neutral_cols}))
-    for key, name in (("vola", "Volatilität Aktienteil"), ("sharpe", "Sharpe Aktienteil"), ("beta", "Beta Aktienteil"),
+        zeilen.append(_z(zeile_name(key, name, True), werte, erkl,
+                         {c: f(k0[c].get(key)) if key in k0.get(c, {}) else "–" for c in neutral_cols}))
+    pg_b = next((z_["pg"]["bench"] for z_ in zusatz.values() if z_.get("pg")), None)
+    if pg_b:        # Erwartung (vorausschauend) je Portfolio – gleiche Szenarien, eigene Aufteilung, Sektoren, Duration
+        zeilen.append(_z("— Erwartung (vorausschauend) —", {i: "" for i in erg}, "", {c: "" for c in neutral_cols}))
+        for key, name, f, erkl in EA_ZEILEN:
+            zeilen.append(_z(name, {i: f(zusatz[i]["pg"].get(key)) if zusatz[i].get("pg") and zusatz[i]["pg"].get(key) is not None
+                                    else "–" for i in erg}, erkl,
+                             {BENCH: f(pg_b.get(key)) if pg_b.get(key) is not None else "–"}))
+    for key, name in (("vola", "Volatilität Aktienteil"), ("sharpe", "Sharpe Aktienteil" + BT), ("beta", "Beta Aktienteil"),
                       ("active_share", "Active Share Aktienteil")):
         fmt = _pct if key in ("vola", "active_share") else _zahl
         zeilen.append(_z(name, {i: fmt(erg[i]["k"].get("Aktienteil", {}).get(key)) for i in erg},
@@ -2674,6 +3019,7 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
     ]
     st.dataframe(pd.DataFrame(zeilen), hide_index=True, width="stretch",
                  column_config={"Bedeutung": st.column_config.TextColumn(width="large")})
+    st.caption(BACKTEST_TEXT)
     vgl_df = pd.DataFrame(zeilen)
     R.h("Kennzahlen nebeneinander")
     R.tabelle(vgl_df, breiten=[34] + [24] * (len(vgl_df.columns) - 2) + [70])
@@ -2684,15 +3030,16 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
                 ((BENCH, erstes["r_b"], BENCH_FARBE), ("Neutral (IPS)", erstes["r_n"], ui.GOLD), ("S&P 500", erstes["r_s"], ui.STAHL))],
              titel="Wertentwicklung (Start = 100)")
     R.h2("Rendite und Risiko")
-    R.tabelle(pd.DataFrame([{"Portfolio": vg["namen"][i], "Rendite p.a.": _pct(e_["k"]["Vorauswahl"].get("rendite"), 1, True),
+    R.text(BACKTEST_TEXT, klein=True)
+    R.tabelle(pd.DataFrame([{"Portfolio": vg["namen"][i], "Rendite p.a." + BT: _pct(e_["k"]["Vorauswahl"].get("rendite"), 1, True),
                              "Volatilität p.a.": _pct(e_["k"]["Vorauswahl"].get("vola")),
-                             "Sharpe": _zahl(e_["k"]["Vorauswahl"].get("sharpe")),
+                             "Sharpe" + BT: _zahl(e_["k"]["Vorauswahl"].get("sharpe")),
                              "Max. Drawdown": _pct(e_["k"]["Vorauswahl"].get("mdd")),
                              "Rendite pro Einheit Vola": _zahl((e_["k"]["Vorauswahl"].get("rendite") or 0)
                                                                / (e_["k"]["Vorauswahl"].get("vola") or float("nan")))}
                             for i, e_ in erg.items()]
-                           + [{"Portfolio": n_, "Rendite p.a.": _pct(k0[n_].get("rendite"), 1, True), "Volatilität p.a.": _pct(k0[n_].get("vola")),
-                               "Sharpe": _zahl(k0[n_].get("sharpe")), "Max. Drawdown": _pct(k0[n_].get("mdd")),
+                           + [{"Portfolio": n_, "Rendite p.a." + BT: _pct(k0[n_].get("rendite"), 1, True), "Volatilität p.a.": _pct(k0[n_].get("vola")),
+                               "Sharpe" + BT: _zahl(k0[n_].get("sharpe")), "Max. Drawdown": _pct(k0[n_].get("mdd")),
                                "Rendite pro Einheit Vola": _zahl((k0[n_].get("rendite") or 0) / (k0[n_].get("vola") or float("nan")))}
                               for n_ in (BENCH, "Neutral (IPS)", "S&P 500") if n_ in k0]), breiten=[60, 35, 35, 30, 35, 40])
     R.neue_seite()
@@ -2732,9 +3079,10 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
                                      hovertemplate="%{text}<br>Vola %{x:.1f} %<br>Rendite %{y:.1f} %<extra></extra>"))
         fig.update_layout(height=340, margin=dict(l=8, r=8, t=10, b=8), showlegend=False)
         fig.update_xaxes(title="Volatilität p.a.", ticksuffix=" %")
-        fig.update_yaxes(title="Rendite p.a.", ticksuffix=" %")
+        fig.update_yaxes(title="Rendite p.a. (Backtest)", ticksuffix=" %")
         ui.zeige(fig)
-    st.caption("Vergangene Werte im gemeinsamen Zeitfenster, konstante Gewichte, dividendenbereinigt – keine Prognose. "
+    st.caption("Backtest: vergangene Werte im gemeinsamen Zeitfenster, heutige Gewichte konstant, dividendenbereinigt – keine "
+               "Prognose (Erwartung siehe Tabelle oben). "
                "Oben links = mehr Rendite bei weniger Schwankung.")
 
     # --- Sektoren nebeneinander ---------------------------------------------------
@@ -3134,7 +3482,7 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
     ticker = sorted({_txt(t).strip().upper().replace(".", "-") for t in aktien["Ticker"] if _txt(t).strip()})
     pos0 = zusammenstellen(aktien.iloc[0:0], treas, 0, 0, False, {})[0]
     proxies = sorted({PROXY[_txt(b)][0] for b in pos0["band"] if _txt(b) in PROXY})
-    hist, fehlt, zeit = lade_historie(tuple(ticker + proxies + [SPX, NEUTRAL_PROXY, RF_TICKER]), int(e["jahre"]))
+    hist, fehlt, zeit = lade_historie(tuple(ticker + proxies + [SPX, NEUTRAL_PROXY, RF_TICKER] + SEKTOR_ETFS), int(e["jahre"]))
     if SPX not in hist:
         st.error("Kursdaten von Yahoo Finance sind gerade nicht erreichbar. Bitte in einer Minute nochmals versuchen.")
         return
@@ -3150,11 +3498,11 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
     if fehl_f:          # Platzhalter-ETF nicht geladen (z. B. Treasury-ETF des Benchmarks nicht im Abruf)
         hist = {**hist, **lade_historie(tuple(fehl_f), int(e["jahre"]))[0]}
         fuell = {t: w for t, w in fuell.items() if t in hist}
-    erg = rechne(pos, cash, total, hist, ctx.alloc["neutral"], fuell)
+    info = {t: P.ticker_info(t) for t in pos.loc[pos["klasse"] == "Aktie", "ticker"]}
+    erg = rechne(pos, cash, total, hist, ctx.alloc["neutral"], fuell, {t: (i_ or {}).get("sektor") for t, i_ in info.items()})
     if erg is None:
         st.error("Zu wenige gemeinsame Kursdaten – Zeitraum vergrössern oder Ticker prüfen.")
         return
-    info = {t: P.ticker_info(t) for t in pos.loc[pos["klasse"] == "Aktie", "ticker"]}
     kv, kn, ks = erg["k"]["Vorauswahl"], erg["k"]["Neutral (IPS)"], erg["k"]["S&P 500"]
     ka = erg["k"].get("Aktienteil", {})
     if erg["start"] is not None and erg["start"] > hist[SPX].index.min() + pd.Timedelta(days=10):
@@ -3191,23 +3539,29 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             return "–"
         return f"<span style='color:{ui.FARBE['Grün'] if ok else ui.FARBE['Rot']}'>{txt or wert}</span>"
     as_a = ka.get("active_share")
+    zr_txt = (f"{kv['von']:%d.%m.%Y} – {kv['bis']:%d.%m.%Y}, {ui.de(kv.get('jahre', 0), 1)} J."
+              if kv.get("von") is not None else f"{e['jahre']} J.")
+    st.markdown(f"**Backtest (historisch)** · heutige Titel und Gewichte rückwirkend über {zr_txt}",
+                help=BACKTEST_TEXT)
     kpi1 = [
-        ("Sharpe Ratio", _zahl(kv.get("sharpe")), f"Benchmark {_zahl(kb.get('sharpe'))} · Aktienteil {_zahl(ka.get('sharpe'))} · "
-                                                   f"neutral {_zahl(kn.get('sharpe'))} · S&P 500 {_zahl(ks.get('sharpe'))}"),
-        ("Rendite p.a.", _pct(kv.get("rendite"), 1, True), f"Benchmark {_pct(kb.get('rendite'), 1, True)} → "
-                                                            f"{_pp(kv.get('mehr_bench'))} · "
-                                                            f"Aktienteil {_pct(ka.get('rendite'), 1, True)}"),
-        ("Volatilität p.a.", _ampel(_pct(kv.get("vola")), (kv.get("vola") or 0) <= float(ips_.get("vola_max") or 99)),
+        ("Sharpe Ratio (Backtest)", _zahl(kv.get("sharpe")),
+         f"± {_zahl(kv.get('sharpe_se'))} Unsicherheit · Benchmark {_zahl(kb.get('sharpe'))} · Aktienteil {_zahl(ka.get('sharpe'))} · "
+         f"neutral {_zahl(kn.get('sharpe'))} · S&P 500 {_zahl(ks.get('sharpe'))}"),
+        ("Rendite p.a. (Backtest)", _pct(kv.get("rendite"), 1, True), f"Benchmark {_pct(kb.get('rendite'), 1, True)} → "
+                                                                       f"{_pp(kv.get('mehr_bench'))} · "
+                                                                       f"Aktienteil {_pct(ka.get('rendite'), 1, True)}"),
+        ("Volatilität p.a. (historisch)", _ampel(_pct(kv.get("vola")), (kv.get("vola") or 0) <= float(ips_.get("vola_max") or 99)),
          f"IPS ≤ {ui.de(ips_.get('vola_max'), 0)} % · Benchmark {_pct(kb.get('vola'))} · Aktienteil {_pct(ka.get('vola'))}"),
-        ("Max. Drawdown", _pct(kv.get("mdd")), f"Benchmark {_pct(kb.get('mdd'))} · neutral {_pct(kn.get('mdd'))} · "
-                                               f"IPS tragbar −{ui.de(ips_.get('verlust_max'), 0)} %"),
+        ("Max. Drawdown (historisch)", _pct(kv.get("mdd")), f"Benchmark {_pct(kb.get('mdd'))} · neutral {_pct(kn.get('mdd'))} · "
+                                                            f"IPS tragbar −{ui.de(ips_.get('verlust_max'), 0)} %"),
     ]
     ui.kopf_kpis(kpi1)
     kpi2 = [
         ("Beta zum S&P 500", _zahl(kv.get("beta")), f"Aktienteil {_zahl(ka.get('beta'))} (IPS {ui.de(ips_.get('beta_min'), 2)}–"
                                                      f"{ui.de(ips_.get('beta_max'), 2)}) · Benchmark {_zahl(kb.get('beta'))}"),
-        ("Tracking Error vs. Benchmark", _ampel(_pct(kv.get("te_bench")), (kv.get("te_bench") or 0) <= float(ips_.get("te_max") or 99)),
-         f"IPS ≤ {ui.de(ips_.get('te_max'), 1)} % · IR {_zahl(kv.get('ir_bench'))} · vs. neutral {_pct(kv.get('te_neutral'))}"),
+        ("Tracking Error (historisch)", _ampel(_pct(kv.get("te_bench")), (kv.get("te_bench") or 0) <= float(ips_.get("te_max") or 99)),
+         f"vs. Benchmark · IPS ≤ {ui.de(ips_.get('te_max'), 1)} % · IR (Backtest) {_zahl(kv.get('ir_bench'))} · "
+         f"vs. neutral {_pct(kv.get('te_neutral'))}"),
         ("Active Share (Aktien)", _ampel(_pct(as_a), as_a is not None and as_lo <= as_a <= as_hi),
          f"IPS {ui.de(as_lo, 0)}–{ui.de(as_hi, 0)} % · gesamt vs. 50/50 {_pct(kv.get('active_share_ges'))}"
          + (f" · inkl. offenes Budget {_pct(kv.get('active_share'))}" if erg["fuell"].get(SPX) else "")),
@@ -3218,8 +3572,61 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
          + f" · {int((pos['klasse'] == 'Aktie').sum())} Titel, effektiv {ui.de(eff_anzahl(pos.loc[pos['klasse'] == 'Aktie', 'wert']), 1)}"),
     ]
     ui.kopf_kpis(kpi2)
+    # --- Erwartung (vorausschauend) neben dem Backtest (Update 21) ------------------------------------------
+    dur_t = None
+    try:                  # Duration aus den einzelnen Anleihen (genauer als die ETF-Näherung), sonst ETF-Näherung
+        import anleihen as AN
+
+        k_ = AN.kurve(fred)
+        df_a = AN.anleihen_tabelle(_treas_df(e["treas"]), k_, ctx.szdef, ctx.szen) if len(k_) >= 5 else None
+        if df_a is not None and len(df_a) and f_t <= 0.5:
+            dur_t = float(AN.mix_anleihen(df_a, ctx.szdef)["duration"])
+    except Exception:  # noqa: BLE001
+        dur_t = None
+    pg = prognose(ctx, erg, pos, total, cash, info, f_a, f_t, duration=dur_t)
+    kpi3 = []
+    if pg:
+        te_max_ = float(ips_.get("te_max") or 99)
+        sel_ = pg.get("sel")
+        kpi3 = [
+            ("Erwartete Rendite p.a.", _pct(pg["e_pa"], 1, True),
+             f"bis Saisonende (3 Mt.) {_pct(pg['e3'], 2, True)} · Benchmark {_pct(pg['bench']['e_pa'], 1, True)} p.a. · "
+             f"Backtest {_pct(kv.get('rendite'), 1, True)}"),
+            ("Sharpe Ratio (ex ante)", _zahl(pg["sharpe"]),
+             f"Benchmark {_zahl(pg['bench']['sharpe'])} · Vola ex ante {_pct(pg['vola'])} · T-Bill heute {_pct(pg['rf'], 2)}"),
+            ("Information Ratio (ex ante)", _zahl(pg["ir"]),
+             f"erwartete Mehrrendite {_pp(pg['akt_pa'], 2)} p.a. / TE {_pct(pg['te'], 2)} · Backtest {_zahl(kv.get('ir_bench'))}"),
+            ("Tracking Error (ex ante)", _ampel(_pct(pg["te"], 2), pg["te"] <= te_max_),
+             f"IPS ≤ {ui.de(ips_.get('te_max'), 1)} % · Szenarien {_pct(pg['te_makro'], 2)} + Titelauswahl "
+             + (f"{_pct(pg['te_sel'], 2)} (historisch)" if sel_ else "nicht geschätzt")),
+            ("Benchmark schlagen bis 28.02.", f"≈ {_pct(pg['p_besser'], 0)}" if pg.get("p_besser") is not None else "–",
+             f"erwartete Mehrrendite 3 Mt. {_pp(pg['akt3'], 2)} · Verlust-Wahrscheinlichkeit ≈ {_pct(pg.get('p_verlust3'), 0)}"),
+        ]
+        st.markdown("**Erwartung (vorausschauend)** · Szenarien Base/Bull/Bear mit euren Wahrscheinlichkeiten",
+                    help="Die Szenario-Simulation des Dashboards (Seite Szenarien → Risiko & Risikobudget) rechnet mit der "
+                         "Aufteilung, den Sektorgewichten und der Duration dieses Portfolios. Die Titelauswahl bekommt keine eigene "
+                         "Renditeerwartung (0), ihr Risiko kommt aus der Kursgeschichte (Titel gegen ihren Sektor-ETF) dazu. "
+                         "Rendite p.a. = Monatserwartung × 12. Diese Zahlen gehören in die Präsentation als Erwartung, der Backtest "
+                         "nur als Plausibilitätscheck.")
+        ui.kopf_kpis(kpi3)
+        prog_df = _prognose_bereich(ctx, pg, total)
+        if not sel_:
+            st.caption("Risiko der Titelauswahl nicht geschätzt (Sektor-ETFs fehlen oder zu wenig Titel mit Sektor) – Tracking Error "
+                       "und Volatilität ex ante sind dann zu tief.")
+    else:
+        st.caption("Erwartung (vorausschauend) nicht verfügbar – es fehlen Szenario-Daten (Seite Szenarien).")
     R.h("Kennzahlen auf einen Blick")
+    R.text(f"Backtest (historisch), {zr_txt} – " + BACKTEST_TEXT, klein=True)
     R.kpis(kpi1 + kpi2)
+    if kpi3:
+        R.h2("Erwartung (vorausschauend)")
+        R.text("Szenario-Simulation mit euren Wahrscheinlichkeiten für Aufteilung, Sektoren und Duration; Titelauswahl ohne eigene "
+               "Renditeerwartung, ihr Risiko gegen die Sektor-ETFs aus der Kursgeschichte. Rendite p.a. = Monatserwartung × 12.",
+               klein=True)
+        R.kpis(kpi3)
+        if prog_df is not None:
+            R.h2("Prognose bis Saisonende je Szenario")
+            R.tabelle(prog_df)
 
     ss["an_kz"] = dict(hash=_hash(_kern(aktien, treas, e["kapital"], e.get("pct") or {}, e.get("bezug", GESAMT))),
                        kz=_kz_zusammenfassen(kv, ka, ak_w, tr_w, cash, total, fuellen))
@@ -3241,9 +3648,10 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             if e2:
                 k = {n_: k[n_] for n_ in ("Vorauswahl", "Aktienteil") if n_ in k} | {"Aktuelles Portfolio": e2["k"]["Vorauswahl"]} | \
                     {n_: k[n_] for n_ in (BENCH, "Neutral (IPS)", "S&P 500") if n_ in k}
-        vgl_df = vergleichstabelle(k)
+        vgl_df = vergleichstabelle(k, backtest=True, prognose={"Vorauswahl": pg, BENCH: pg["bench"]} if pg else None)
         st.dataframe(vgl_df, hide_index=True, width="stretch",
                      column_config={"Bedeutung": st.column_config.TextColumn(width="large")})
+        st.caption(BACKTEST_TEXT)
         R.h("Kennzahlen im Vergleich")
         R.text("Vorauswahl = ganzes Portfolio (Aktien, Treasuries, Cash" + (", offenes Budget als Index" if erg["fuell"] else "")
                + ") · Aktienteil = nur eure Titel, auf 100 % hochgerechnet · Benchmark = Strategie des Dozenten 50 % S&P 500 / 50 % "
@@ -3293,21 +3701,11 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                    f"{ctx.alloc['neutral'].get('cash', 5):.0f} % Cash. Vergangene Werte sind keine Prognose. Kurse {zeit}.")
 
     with t_bm:
-        _bereich_benchmark(ctx, erg, pos, info, total, cash, ak_w, tr_w, f_a, f_t, cash_eff, R)
+        _bereich_benchmark(ctx, erg, pos, info, total, cash, ak_w, tr_w, f_a, f_t, cash_eff, R, pg)
 
     with t_ips:
         import ips_abgleich as IA
 
-        dur_t = None
-        try:                  # Duration aus den einzelnen Anleihen (genauer als die ETF-Näherung), sonst ETF-Näherung
-            import anleihen as AN
-
-            k_ = AN.kurve(fred)
-            df_a = AN.anleihen_tabelle(_treas_df(e["treas"]), k_, ctx.szdef, ctx.szen) if len(k_) >= 5 else None
-            if df_a is not None and len(df_a) and f_t <= 0.5:
-                dur_t = float(AN.mix_anleihen(df_a, ctx.szdef)["duration"])
-        except Exception:  # noqa: BLE001
-            dur_t = None
         m_ips = IA.messwerte_portfolio(ctx, erg, pos, total, cash, info, f_a, f_t, duration=dur_t)
         R.neue_seite()
         IA.anzeigen(IA.gap_analyse(ctx.ips, ctx.alloc, m_ips), R=R,
@@ -3340,8 +3738,8 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                 "Gewicht im Aktienteil": _pct(erg["gew_a"][t] * 100, 3) if t in erg["gew_a"] else "–",
                 "Risikobeitrag": _pct(erg["beitrag"].get(t)),
                 "Risikobeitrag im Aktienteil": _pct(erg["beitrag_a"].get(t)) if t in erg["gew_a"] else "–",
-                "Rendite p.a.": _pct(ke.get("rendite"), 1, True), "Vola p.a.": _pct(ke.get("vola")),
-                "Sharpe": _zahl(ke.get("sharpe")), "Beta": _zahl(ke.get("beta")), "Max. DD": _pct(ke.get("mdd")),
+                "Rendite p.a." + BT: _pct(ke.get("rendite"), 1, True), "Vola p.a.": _pct(ke.get("vola")),
+                "Sharpe" + BT: _zahl(ke.get("sharpe")), "Beta": _zahl(ke.get("beta")), "Max. DD": _pct(ke.get("mdd")),
                 "Korr. zum Rest": _zahl(ke.get("korr_rest")),
                 **({"KGV fwd": _zahl(f.get("kgv_fwd"), 1), "Div.-Rendite": _pct((f.get("div") or 0) * 100 if f.get("div") is not None else None, 2)}
                    if e["fund"] else {})})
@@ -3352,8 +3750,8 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             zeilen.append({"Titel": fuell_name.get(t, t), "Name": "Platzhalter, noch nicht verteilt", "Sektor": "–", "Menge": "–",
                            "Kurs": "–", "Wert USD": ui.de(w, 0), "Gewicht": _pct(w / total * 100, 3), "Gewicht im Aktienteil": "–",
                            "Risikobeitrag": _pct(erg["beitrag"].get(t)), "Risikobeitrag im Aktienteil": "–",
-                           "Rendite p.a.": _pct(ke.get("rendite"), 1, True), "Vola p.a.": _pct(ke.get("vola")),
-                           "Sharpe": _zahl(ke.get("sharpe")), "Beta": _zahl(ke.get("beta")), "Max. DD": _pct(ke.get("mdd")),
+                           "Rendite p.a." + BT: _pct(ke.get("rendite"), 1, True), "Vola p.a.": _pct(ke.get("vola")),
+                           "Sharpe" + BT: _zahl(ke.get("sharpe")), "Beta": _zahl(ke.get("beta")), "Max. DD": _pct(ke.get("mdd")),
                            "Korr. zum Rest": _zahl(ke.get("korr_rest")),
                            **({"KGV fwd": "–", "Div.-Rendite": "–"} if e["fund"] else {})})
         st.dataframe(pd.DataFrame(zeilen), hide_index=True, width="stretch")
@@ -3484,7 +3882,7 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             ui.zeige(fig)
 
     with t5:
-        _gewichte_bereich(ctx, erg, pos, info, total, letzte, R, (tab, kapital_std, ctx.alloc))
+        _gewichte_bereich(ctx, erg, pos, info, total, letzte, R, (tab, kapital_std, ctx.alloc), pg)
 
     _anleihen_pdf(R, ctx, fred, e, cash_eff)
     R.h("Methodik")
@@ -3492,7 +3890,11 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
            "Tageskurse (Yahoo Finance), konstante Gewichte, annualisiert mit 252 Handelstagen. Risikofreier Zins: 13-Wochen-T-Bill "
            f"(Ø {ui.de(kv['rf'], 2)} %). Cash verzinst wie in der Simulation mit SOFR − 0,5 %. Treasuries in den Kennzahlen über ETFs je "
            "Laufzeitband (Näherung); Anleihen-Teil mit den einzelnen Anleihen auf der FRED-Zinskurve. Vergangene Werte sind keine "
-           "Prognose.", klein=True)
+           "Prognose: Rendite, Sharpe, IR und alle Zahlen mit «(Backtest)» enthalten Look-ahead- und Survivorship-Bias, weil die "
+           "heutigen Titel mit dem Wissen von heute ausgewählt wurden. Erwartung (vorausschauend): Szenario-Simulation des Dashboards "
+           "(20'000 Ziehungen, Base/Bull/Bear mit den Wahrscheinlichkeiten des Teams) mit Aufteilung, Sektoren und Duration dieses "
+           "Portfolios; Titelauswahl ohne eigene Renditeerwartung, ihr Risiko (Titel gegen den Sektor-ETF) aus der Kursgeschichte, "
+           "unabhängig dazugezählt. Sharpe ex ante gegen den heutigen T-Bill.", klein=True)
     pf_name = _wert("an_pf_name", "") or (ss.get("an_pf", {}).get(ss.get("an_aktiv"), {}) or {}).get("name", "Analyse")
     dname = f"Analyse_{re.sub(r'[^A-Za-z0-9]+', '_', str(pf_name)).strip('_') or 'Portfolio'}_{datetime.now():%Y-%m-%d}.pdf"
     if auto_pdf:
@@ -3613,7 +4015,7 @@ def _download_leiste(ctx, fred: dict):
 # Benchmark & Active Share (Update 16)
 # ---------------------------------------------------------------------------
 def _bereich_benchmark(ctx, erg: dict, pos: pd.DataFrame, info: dict, total: float, cash: float, ak_w: float, tr_w: float,
-                       f_a: float, f_t: float, cash_eff: float, R):
+                       f_a: float, f_t: float, cash_eff: float, R, pg: dict | None = None):
     """Reiter «Benchmark & Active Share»: Anlageklassen, Sektoren und Titel gegen die Benchmark des Dozenten."""
     import benchmark as BM
 
@@ -3656,12 +4058,15 @@ def _bereich_benchmark(ctx, erg: dict, pos: pd.DataFrame, info: dict, total: flo
     ]
     ui.kopf_kpis(kp)
     ui.kopf_kpis([
-        ("Mehrrendite vs. Benchmark p.a.", _pp(kv.get("mehr_bench")), f"Portfolio {_pct(kv.get('rendite'), 1, True)} · "
-                                                                               f"Benchmark {_pct(kb.get('rendite'), 1, True)}"),
-        ("Tracking Error vs. Benchmark", _pct(kv.get("te_bench")), f"IPS ≤ {ui.de(ips_.get('te_max'), 1)} % · Information Ratio "
-                                                                     f"{_zahl(kv.get('ir_bench'))}"),
-        ("Volatilität", _pct(kv.get("vola")), f"Benchmark {_pct(kb.get('vola'))}"),
-        ("Sharpe Ratio", _zahl(kv.get("sharpe")), f"Benchmark {_zahl(kb.get('sharpe'))}"),
+        ("Mehrrendite vs. Benchmark p.a." + BT, _pp(kv.get("mehr_bench")), f"Portfolio {_pct(kv.get('rendite'), 1, True)} · "
+                                                                                    f"Benchmark {_pct(kb.get('rendite'), 1, True)}"
+                                                                                    + (f" · erwartet {_pp(pg['akt_pa'], 2)}" if pg else "")),
+        ("Tracking Error vs. Benchmark (historisch)", _pct(kv.get("te_bench")),
+         f"IPS ≤ {ui.de(ips_.get('te_max'), 1)} % · IR (Backtest) {_zahl(kv.get('ir_bench'))}"
+         + (f" · ex ante TE {_pct(pg['te'], 2)}, IR {_zahl(pg['ir'])}" if pg else "")),
+        ("Volatilität (historisch)", _pct(kv.get("vola")), f"Benchmark {_pct(kb.get('vola'))}"),
+        ("Sharpe Ratio" + BT, _zahl(kv.get("sharpe")), f"Benchmark {_zahl(kb.get('sharpe'))}"
+                                                        + (f" · ex ante {_zahl(pg['sharpe'])}" if pg else "")),
     ])
     R.neue_seite()
     R.h("Benchmark & Active Share")
@@ -3742,7 +4147,77 @@ def _bereich_benchmark(ctx, erg: dict, pos: pd.DataFrame, info: dict, total: flo
 # ---------------------------------------------------------------------------
 # Gewichte optimieren und ins Analyseportfolio übernehmen (Update 16)
 # ---------------------------------------------------------------------------
-VARIANTEN = {"heute": "Heute", "max_sharpe": "Max. Sharpe", "min_vola": "Min. Volatilität", "max_ir": "Max. IR vs. Benchmark"}
+VARIANTEN = {"heute": "Heute", "max_sharpe": "Max. Sharpe (Backtest)", "max_sharpe_ex": "Max. Sharpe (Szenarien)",
+             "min_vola": "Min. Volatilität", "max_ir": "Max. IR vs. Benchmark", "min_te": "Min. Tracking Error",
+             "max_as": "Max. Active Share", "min_as": "Min. Active Share", "ziel_as": "Active Share auf Ziel",
+             "ziel_beta": "Beta Aktienteil auf Ziel", "gleich": "Gleichmässig (max. effektive Anzahl)",
+             "max_rendite": "Max. Rendite (Backtest, gedämpft)"}
+OPT_HILFE = {
+    "max_sharpe": "höchste Sharpe Ratio mit den (gedämpften) Renditen der Vergangenheit",
+    "max_sharpe_ex": "höchste Sharpe Ratio mit den Szenario-Renditen je Titel (S&P 500 + Sektorwirkung eurer Szenarien), Risiko "
+                     "aus der Kursgeschichte – vorausschauend. Mit «Sektorgewichte halten» haben alle Titel eines Sektors dieselbe "
+                     "Erwartung, dann wird innerhalb der Sektoren nur das Risiko optimiert.",
+    "min_vola": "tiefste Schwankung des ganzen Portfolios", "max_ir": "höchste Information Ratio gegen die Benchmark (Backtest)",
+    "min_te": "möglichst nahe an der Benchmark 50/50 (tiefster Tracking Error)",
+    "max_as": "Titelgewichte möglichst weit weg vom Index (hoher Active Share)",
+    "min_as": "Titelgewichte möglichst nahe am Index (tiefer Active Share)",
+    "ziel_as": "Active Share des Aktienteils möglichst genau auf den Zielwert", "ziel_beta": "Beta des Aktienteils auf den Zielwert",
+    "gleich": "Gewichte möglichst gleichmässig (höchste effektive Anzahl Titel, beste Streuung)",
+    "max_rendite": "höchste Rendite der Vergangenheit (gedämpft) – nur sinnvoll zusammen mit Grenzen"}
+OPT_STANDARD = ["max_sharpe", "max_sharpe_ex", "min_vola", "max_ir", "min_te", "ziel_as"]
+
+
+def _prognose_bereich(ctx, pg: dict, total: float) -> pd.DataFrame | None:
+    """Prognose der künftigen Rendite aus den Szenarien: je Szenario (Base/Bull/Bear mit Team-Wahrscheinlichkeit) Rendite bis
+    Saisonende für Portfolio und Benchmark, gewichteter Erwartungswert, Bandbreite (Normalnäherung, inkl. Titelrisiko) und
+    erwarteter Endwert in USD, dazu der Pfad über die drei Monate."""
+    sz = pg.get("szen") or {}
+    if not sz:
+        return None
+    zeilen = []
+    for sid, v in sz.items():
+        d_ = ctx.szdef.get(sid, {})
+        p_ = float(ctx.szen.loc[sid, "p"]) if sid in ctx.szen.index else None
+        zeilen.append({"Szenario": d_.get("name") or d_.get("kurz") or sid, "Wahrscheinlichkeit": _pct(p_, 0),
+                       "Portfolio 3 Mt.": _pct(v["r_p"], 2, True), "Benchmark 3 Mt.": _pct(v["r_b"], 2, True),
+                       "Mehrrendite": _pp(v["aktiv"], 2), "Endwert 28.02.": f"{ui.de(total * (1 + v['r_p'] / 100), 0)} USD",
+                       "davon Aufteilung / Sektoren / Duration": " / ".join(_pp(v.get(k_), 2) for k_ in
+                                                                           ("Asset Allocation", "Sektor-Wetten", "Duration & Kurve"))})
+    lo, hi = pg["e3"] - 1.645 * pg["s3"], pg["e3"] + 1.645 * pg["s3"]
+    zeilen.append({"Szenario": "Erwartung (gewichtet)", "Wahrscheinlichkeit": "100 %", "Portfolio 3 Mt.": _pct(pg["e3"], 2, True),
+                   "Benchmark 3 Mt.": _pct(pg["bench"]["e3"], 2, True), "Mehrrendite": _pp(pg["akt3"], 2),
+                   "Endwert 28.02.": f"{ui.de(total * (1 + pg['e3'] / 100), 0)} USD",
+                   "davon Aufteilung / Sektoren / Duration": " / ".join(_pp(pg["teile"].get(k_, 0) / 4, 2) for k_ in
+                                                                       ("Asset Allocation", "Sektor-Wetten", "Duration & Kurve"))})
+    zeilen.append({"Szenario": "Bandbreite 90 %", "Wahrscheinlichkeit": "", "Portfolio 3 Mt.": f"{_pct(lo, 1, True)} bis {_pct(hi, 1, True)}",
+                   "Benchmark 3 Mt.": "", "Mehrrendite": "", "Endwert 28.02.": f"{ui.de(total * (1 + lo / 100), 0)} – "
+                                                                               f"{ui.de(total * (1 + hi / 100), 0)} USD",
+                   "davon Aufteilung / Sektoren / Duration": ""})
+    df = pd.DataFrame(zeilen)
+    with st.expander("Prognose der Rendite bis Saisonende (28.02.) – je Szenario, Bandbreite, Endwert", icon=":material/insights:"):
+        st.dataframe(df, hide_index=True, width="stretch")
+        # Pfad über die drei Monate: Erwartung und 90 %-Band (Streuung wächst mit √Monate)
+        m_ = np.array([0, 1, 2, 3])
+        e_ = pg["e3"] / 3 * m_
+        s_ = pg["s3"] * np.sqrt(m_ / 3)
+        namen_m = ["Start 01.12."] + [f"Ende {mo.get('name', mo.get('id', ''))}" for mo in C.MONATE[:3]]
+        fig = go.Figure([
+            go.Scatter(x=namen_m, y=total * (1 + (e_ + 1.645 * s_) / 100), line=dict(width=0), showlegend=False, hoverinfo="skip"),
+            go.Scatter(x=namen_m, y=total * (1 + (e_ - 1.645 * s_) / 100), fill="tonexty", fillcolor="rgba(31,78,140,0.12)",
+                       line=dict(width=0), name="90 %-Band"),
+            go.Scatter(x=namen_m, y=total * (1 + e_ / 100), name="Erwartung Portfolio", line=dict(color=ui.BLAU, width=2.4)),
+            go.Scatter(x=namen_m, y=total * (1 + pg["bench"]["e3"] / 3 * m_ / 100), name="Erwartung Benchmark",
+                       line=dict(color=BENCH_FARBE, width=1.6, dash="dot"))]
+            + [go.Scatter(x=namen_m, y=total * (1 + v["r_p"] / 3 * m_ / 100), name=(ctx.szdef.get(sid, {}).get("kurz") or sid),
+                          line=dict(width=1, dash="dash"), opacity=0.7) for sid, v in sz.items()])
+        fig.update_layout(height=320, margin=dict(l=8, r=8, t=10, b=8), hovermode="x unified")
+        fig.update_yaxes(title="Wert USD", tickformat=",.0f")
+        ui.zeige(fig)
+        st.caption("Szenario-Renditen aus der Simulation der Seite Szenarien (Monatswerte × 3, Szenario bleibt bis Saisonende). "
+                   "Bandbreite: Normalnäherung mit der Streuung der Simulation plus dem Risiko der Titelauswahl. Die Titelauswahl "
+                   "selbst hat keine Renditeprognose (0) – ändert ihr Szenario-Wahrscheinlichkeiten oder Monatswerte, ändert sich "
+                   "diese Prognose überall mit.")
+    return df
 
 
 def _gewichte_uebernehmen(neu: dict, total: float, als_kopie: bool, speichern: bool, label: str, grad: int, args: tuple):
@@ -3788,11 +4263,36 @@ def _gewichte_uebernehmen(neu: dict, total: float, als_kopie: bool, speichern: b
                              + "Ins echte Portfolio kommt es wie immer über «Analyseportfolio ins Portfolio übernehmen».")
 
 
-def _gewichte_bereich(ctx, erg: dict, pos: pd.DataFrame, info: dict, total: float, letzte: dict, R, args: tuple):
+def ex_ante_titel(ctx, aktien: list[str], sektor_von: dict, gew: dict, pg: dict | None) -> dict | None:
+    """Szenario-Erwartung je Titel in % pro Monat: S&P 500 + Sektorwirkung − Index-Mittel der Sektorwirkung (wie
+    risiko.berechne), gewichtet mit euren Wahrscheinlichkeiten. «_fest» = Beitrag des übrigen Portfolios (Treasuries, Cash,
+    Platzhalter) = Gesamterwartung der Prognose − Beitrag dieser Titel."""
+    if not pg:
+        return None
+    try:
+        from makro import szenarien as SZ
+        import benchmark as BM
+
+        g = SZ.gewichtet(ctx.szdef, ctx.szen)
+        try:
+            b_s = BM.sektor_gewichte("gueltig") if BM.aktuell() is not None else dict(C.SP500_GEWICHT)
+        except Exception:  # noqa: BLE001
+            b_s = dict(C.SP500_GEWICHT)
+        sp = float(g["param"].get("sp500", 0.0))
+        mitte = sum(b_s.get(x, 0.0) / 100 * float(g["sektoren"].get(x, 0.0)) for x in C.SEKTOREN)
+        mu = {t: sp + float(g["sektoren"].get(sektor_von.get(t) or "", 0.0)) - mitte for t in aktien}
+        mu["_fest"] = pg["e_pa"] / 12 - sum(gew.get(t, 0.0) * mu[t] for t in aktien)
+        return mu
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _gewichte_bereich(ctx, erg: dict, pos: pd.DataFrame, info: dict, total: float, letzte: dict, R, args: tuple,
+                      pg: dict | None = None):
     import benchmark as BM
 
     ips_ = ctx.ips
-    st.markdown("Optimiert die Gewichte **eurer Aktien** auf die gewählte Kennzahl – Treasuries, Cash und offenes Budget bleiben "
+    st.markdown("Optimiert die Gewichte **eurer Aktien** auf die gewählten Kennzahlen – Treasuries, Cash und offenes Budget bleiben "
                 "fix, die Aktienquote auch. Mit «Sektorgewichte halten» bleibt zusätzlich die Summe je Sektor gleich, eure "
                 "Sektorallokation wird also nicht verändert – optimiert wird nur die Titelauswahl innerhalb der Sektoren.")
     with st.container(border=True):
@@ -3809,20 +4309,70 @@ def _gewichte_bereich(ctx, erg: dict, pos: pd.DataFrame, info: dict, total: floa
         daempf = c4.slider("Renditen dämpfen", 0, 100, 50, step=10, format="%d %%", key="an_opt_d",
                            help="Historische Renditen sind ein schwacher Schätzer. 50 % = je Titel halb eigene Rendite, halb "
                                 "Durchschnitt aller Titel. 100 % = nur Risiko zählt (Max. Sharpe ≈ Risiko-Optimierung).")
+    as_lo, as_hi = float(ips_.get("active_share_min") or 20), float(ips_.get("active_share_max") or 80)
+    with st.container(border=True):
+        st.markdown("**Ziele und Grenzen** · jedes gewählte Ziel ergibt einen Vorschlag; die Grenzen gelten für alle Vorschläge")
+        z1, z2, z3 = st.columns([2.4, 0.8, 0.8])
+        ziele = z1.multiselect("Optimieren auf", [k_ for k_ in VARIANTEN if k_ != "heute"], default=OPT_STANDARD,
+                               format_func=VARIANTEN.get, key="an_opt_ziele",
+                               help="\n".join(f"- **{VARIANTEN[k_]}**: {h_}" for k_, h_ in OPT_HILFE.items()))
+        as_ziel = z2.number_input("Active Share Ziel (%)", 0.0, 100.0, value=round((as_lo + as_hi) / 2, 1), step=1.0, format="%.1f",
+                                  key="an_opt_asziel", help="für «Active Share auf Ziel» · Standard = Mitte des IPS-Bands")
+        beta_ziel = z3.number_input("Beta Ziel (Aktienteil)", 0.3, 2.0, value=1.0, step=0.05, format="%.2f", key="an_opt_betaziel",
+                                    help="für «Beta Aktienteil auf Ziel»")
+        n1, n2, n3, n4 = st.columns(4)
+        g_as = n1.toggle(f"Active Share {ui.de(as_lo, 0)}–{ui.de(as_hi, 0)} %", value=True, key="an_opt_g_as",
+                         help="IPS-Band des Active Share (Aktienteil gegen den S&P 500 der Benchmark) einhalten")
+        g_te = n2.toggle(f"Tracking Error ≤ {ui.de(ips_.get('te_max'), 1)} %", value=True, key="an_opt_g_te",
+                         help="IPS-Grenze, historisch gegen die Benchmark 50/50")
+        g_vo = n3.toggle(f"Volatilität ≤ {ui.de(ips_.get('vola_max'), 0)} %", value=True, key="an_opt_g_vo", help="IPS-Grenze, historisch")
+        g_be = n4.toggle(f"Beta Aktienteil {ui.de(ips_.get('beta_min'), 2)}–{ui.de(ips_.get('beta_max'), 2)}", value=True,
+                         key="an_opt_g_be", help="IPS-Band für das Beta des Aktienteils zum S&P 500")
+    grenzen = {"as": (as_lo, as_hi) if g_as else None, "te": float(ips_["te_max"]) if g_te and ips_.get("te_max") else None,
+               "vola": float(ips_["vola_max"]) if g_vo and ips_.get("vola_max") else None,
+               "beta": (float(ips_.get("beta_min") or 0.8), float(ips_.get("beta_max") or 1.2)) if g_be else None}
     fix_ = set(erg["fuell"]) - set(pos["ticker"])
     sektor_von = {t: (info.get(t) or {}).get("sektor") or "Unbekannt" for t in pos["ticker"]}
-    o = optimieren(erg["R"], erg["rf"], erg.get("r_b"), erg["gew"], erg["cash"], fix=fix_, sektor_von=sektor_von,
-                   deckel=deckel / 100, mindest=mindest / 100, sektor_halten=halten, daempfung=daempf / 100)
+    akt_ = [t for t in erg["gew"] if t in erg["R"].columns and t not in {v[0] for v in PROXY.values()} and t not in fix_]
+    as_d = as_vorbereiten(akt_)
+    ex_ = ex_ante_titel(ctx, akt_, sektor_von, erg["gew"], pg)
+    if as_d is None and any(z_ in ziele for z_ in ("max_as", "min_as", "ziel_as")):
+        st.caption("Active-Share-Ziele brauchen die Benchmark-Datei (Einstellungen) – ausgelassen.")
+    if ex_ is None and "max_sharpe_ex" in ziele:
+        st.caption("«Max. Sharpe (Szenarien)» braucht die Szenario-Erwartung – ausgelassen.")
+    import hashlib
+
+    sig = hashlib.sha1(json.dumps(dict(g=sorted((t, round(w, 9)) for t, w in erg["gew"].items()), c=round(erg["cash"], 9),
+                                       r=[str(erg["R"].index[0]), str(erg["R"].index[-1]), len(erg["R"])], d=deckel, m=mindest,
+                                       h=halten, dm=daempf, z=ziele, gr=grenzen, a=as_ziel, b=beta_ziel,
+                                       ex=sorted((k_, round(v_, 6)) for k_, v_ in (ex_ or {}).items())),
+                                  default=str).encode()).hexdigest()
+    alt = st.session_state.get("an_opt_cache")
+    if alt and alt[0] == sig:
+        o = alt[1]
+    else:
+        with st.spinner("Optimiere …"):
+            o = optimieren(erg["R"], erg["rf"], erg.get("r_b"), erg["gew"], erg["cash"], fix=fix_, sektor_von=sektor_von,
+                           deckel=deckel / 100, mindest=mindest / 100, sektor_halten=halten, daempfung=daempf / 100,
+                           ziele=ziele or ["max_sharpe"], grenzen=grenzen, as_daten=as_d, ex_ante=ex_, as_ziel=as_ziel,
+                           beta_ziel=beta_ziel)
+        st.session_state["an_opt_cache"] = (sig, o)
     if o is None:
         st.caption("Für eine Optimierung mindestens zwei Aktien mit Kursgeschichte eingeben.")
         return
     for h in o["hinweise"]:
         st.caption(h)
+    for n_, b_ in (o.get("gelockert") or {}).items():
+        st.warning(f"Grenze «{n_}» ist mit diesen Titeln und Vorgaben nicht erreichbar – es fehlen mindestens "
+                   f"{ui.de(b_, 2)}{'' if 'Beta' in n_ else ' Pp'}. Sie wird darum bei den Vorschlägen nicht angewendet (sonst "
+                   "wären alle gleich); das Bestmögliche zeigt das passende Ziel (z. B. «Min. Active Share», «Min. Tracking Error»). Lösen: Sektorgewichte freigeben, Höchstgewicht erhöhen oder Titel "
+                   "ergänzen (beim Active Share: grosse Indextitel ergänzen senkt ihn, kleine Titel heben ihn).",
+                   icon=":material/report:")
     ohne = [t for t in pos.loc[pos["klasse"] == "Aktie", "ticker"] if t not in o["aktien"]]
     if ohne:
         st.caption("Ohne Kursgeschichte nicht optimiert (Gewicht bleibt): " + ", ".join(ohne))
     gew_v = {"heute": {t: erg["gew"][t] for t in o["aktien"]}}
-    gew_v.update({k_: o[k_] for k_ in ("max_sharpe", "min_vola", "max_ir") if k_ in o})
+    gew_v.update({k_: o[k_] for k_ in o["ziele"] if k_ in o})
     stats = {}
     for k_, w_ in gew_v.items():
         r_ = portfolio_reihe(erg["R"], erg["rf"], {**o["fest"], **w_}, erg["cash"])
@@ -3833,23 +4383,46 @@ def _gewichte_bereich(ctx, erg: dict, pos: pd.DataFrame, info: dict, total: floa
             kk["active_share"] = ad["active_share"] if ad else None
             kk["max_w"] = max(w_.values()) * 100
             kk["n"] = sum(1 for v in w_.values() if v > 1e-5)
+            kk["eff"] = eff_anzahl(pd.Series(w_))
             kk["umschlag"] = sum(abs(w_[t] - gew_v["heute"][t]) for t in w_) / 2 * 100
+            ka_ = kennzahlen(portfolio_reihe(erg["R"], erg["rf"], {t: w / o["anteil"] for t, w in w_.items()}, 0.0), erg["rf"], erg["r_s"])
+            kk["beta_a"] = ka_.get("beta")
+            if ex_ and pg:      # vorausschauend: Szenario-Erwartung mit diesen Gewichten (Rest des Portfolios wie heute)
+                kk["e_pa"] = 12 * (ex_["_fest"] + sum(w * ex_.get(t, 0.0) for t, w in w_.items()))
+                kk["akt_pa"] = kk["e_pa"] - pg["bench"]["e_pa"]
         stats[k_] = kk
     zeilen = []
-    for key, name, f in (("sharpe", "Sharpe Ratio", _zahl), ("rendite", "Rendite p.a.", lambda x: _pct(x, 1, True)),
-                         ("vola", "Volatilität p.a.", _pct), ("mdd", "Max. Drawdown", _pct), ("beta", "Beta zum S&P 500", _zahl),
-                         ("te_bench", "Tracking Error vs. Benchmark", _pct), ("ir_bench", "Information Ratio vs. Benchmark", _zahl),
-                         ("active_share", "Active Share Aktien", _pct), ("max_w", "Grösstes Titelgewicht", lambda x: _pct(x, 3)),
+    for key, name, f in (("e_pa", "Erwartete Rendite p.a. (Szenarien)", lambda x: _pct(x, 2, True)),
+                         ("akt_pa", "Erwartete Mehrrendite vs. Benchmark p.a.", lambda x: _pp(x, 2)),
+                         ("sharpe", "Sharpe Ratio" + BT, _zahl), ("rendite", "Rendite p.a." + BT, lambda x: _pct(x, 1, True)),
+                         ("vola", "Volatilität p.a. (historisch)", _pct), ("mdd", "Max. Drawdown", _pct),
+                         ("beta", "Beta zum S&P 500 (gesamt)", _zahl), ("beta_a", "Beta Aktienteil", _zahl),
+                         ("te_bench", "Tracking Error vs. Benchmark (historisch)", _pct),
+                         ("ir_bench", "Information Ratio vs. Benchmark" + BT, _zahl),
+                         ("active_share", "Active Share Aktien", lambda x: _pct(x, 1)),
+                         ("max_w", "Grösstes Titelgewicht", lambda x: _pct(x, 3)),
                          ("n", "Titel mit Gewicht", lambda x: str(int(x)) if x is not None else "–"),
+                         ("eff", "Effektive Anzahl Titel", lambda x: _zahl(x, 1)),
                          ("umschlag", "Umschichtung (einfach)", lambda x: _pct(x, 1))):
+        if not any(key in (stats.get(k_) or {}) for k_ in gew_v):
+            continue
         zeilen.append({"Kennzahl": name, **{VARIANTEN[k_]: f(stats[k_].get(key)) if stats.get(k_) else "–" for k_ in gew_v}})
+    if o["nebenbedingungen"]:
+        zeilen.append({"Kennzahl": "Grenzen eingehalten", **{
+            VARIANTEN[k_]: ("✓ alle" if all(ok_ for _, ok_ in o["erfuellt"].get(k_, [])) else
+                            "✗ " + ", ".join(n_ for n_, ok_ in o["erfuellt"].get(k_, []) if not ok_)) for k_ in gew_v}})
     vgl = pd.DataFrame(zeilen)
     st.dataframe(vgl, hide_index=True, width="stretch")
+    if o["nebenbedingungen"] and any(not all(ok_ for _, ok_ in o["erfuellt"].get(k_, [])) for k_ in o["ziele"]):
+        st.caption("✗ = diese Grenze ist mit den übrigen Vorgaben (Höchst-/Mindestgewicht, Sektorsummen) nicht erreichbar – der "
+                   "Vorschlag liegt dann so nahe wie möglich daran. Lösen: Sektorgewichte freigeben, Höchstgewicht erhöhen "
+                   "oder Titel ergänzen.")
     st.caption(f"Historisch im gewählten Zeitraum mit konstanten Gewichten (inkl. Treasuries und Cash). IPS: Vola ≤ "
                f"{ui.de(ips_.get('vola_max'), 0)} %, TE ≤ {ui.de(ips_.get('te_max'), 1)} %, Active Share "
                f"{ui.de(ips_.get('active_share_min'), 0)}–{ui.de(ips_.get('active_share_max'), 0)} %. Optimierte Gewichte passen "
                "perfekt zur Vergangenheit – die Dämpfung und die Grenzen halten sie vernünftig. Umschichtung = halbe Summe der "
-               "Gewichtsänderungen.")
+               "Gewichtsänderungen. Die Erwartung (vorausschauend) bleibt mit «Sektorgewichte halten» gleich, weil die Szenarien "
+               "keine Renditen einzelner Titel kennen: Was die Optimierung an Sharpe oder IR gewinnt, ist reiner Backtest.")
     tz = []
     for t in o["aktien"]:
         z = {"Titel": t, "Name": (info.get(t) or {}).get("name", ""), "Sektor": sektor_von.get(t, "")}
@@ -3888,7 +4461,9 @@ def _gewichte_bereich(ctx, erg: dict, pos: pd.DataFrame, info: dict, total: floa
     R.neue_seite()
     R.h("Gewichte optimieren (historisch, nur Denkanstoss)")
     R.text(f"Höchstgewicht je Titel {ui.de(deckel, 3)} %, Mindestgewicht {ui.de(mindest, 3)} %, Sektorgewichte "
-           f"{'gehalten' if halten else 'frei'}, Renditen zu {daempf} % gedämpft. Treasuries, Cash und offenes Budget fix.", klein=True)
+           f"{'gehalten' if halten else 'frei'}, Renditen zu {daempf} % gedämpft. Treasuries, Cash und offenes Budget fix. "
+           + ("Grenzen für alle Vorschläge: " + ", ".join(o["nebenbedingungen"]) + ". " if o["nebenbedingungen"] else "")
+           + (f"Active Share Ziel {ui.de(as_ziel, 1)} %. " if "ziel_as" in o["ziele"] else ""), klein=True)
     R.tabelle(vgl)
     R.tabelle(tdf, max_zeilen=400)
 
