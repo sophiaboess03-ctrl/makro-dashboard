@@ -1555,12 +1555,74 @@ def sektor_skalieren(df: pd.DataFrame, anteile: dict, ziel_summe: float, basis: 
     return df
 
 
-def _sek_form(sfx: str, aktion: str, ziele: dict):
-    """Formular «Sektorgewichtung» abgeschickt: anwenden, Ziele der Sektorallokation einsetzen oder auf Ist zurücksetzen."""
+def taktik_anteile(ist: dict, taktik: dict) -> tuple[dict, list]:
+    """Sektoranteile (% des Aktienteils) aus der Taktik (% des Vermögens / Aktienquote) für die vertretenen Sektoren.
+    Fehlen Sektoren der Taktik im Portfolio, werden die übrigen auf 100 % hochgerechnet; Titel ohne bekannten Sektor
+    behalten ihren Anteil. Gibt (anteile, fehlende Sektoren) zurück."""
+    qa = float(taktik.get("aktien") or 0)
+    sek = taktik.get("sektoren") or {}
+    if qa <= 0:
+        return {}, []
+    fest = {s: ist[s] for s in ist if s not in C.SEKTOREN}            # «Unbekannt» bleibt wie es ist
+    roh = {s: float(sek.get(s) or 0) / qa * 100 for s in ist if s in C.SEKTOREN}
+    tot = sum(roh.values())
+    if tot <= 0:
+        return {}, []
+    platz = 100.0 - sum(fest.values())
+    out = {s: v / tot * platz for s, v in roh.items()}
+    out.update(fest)
+    fehlen = [s for s in C.SEKTOREN if s not in ist and float(sek.get(s) or 0) > 0]
+    return out, fehlen
+
+
+def _sek_taktik(taktik: dict):
+    """Update 26: Aufteilung (Aktien/Treasuries/Cash) und Sektor-Zielgewichte der Taktik in einem Schritt übernehmen.
+    Die Aktien werden aufs ganze Aktienbudget verteilt (Titel im Sektor behalten ihr Verhältnis, ganze Stücke gemeinsam)."""
+    ss = st.session_state
+    if "an_aktien" not in ss:
+        return
+    summe_vorher = sektor_ist(ss["an_aktien"])[1]
+    alt = (float(ss.get("an_p_ak") or 0), float(ss.get("an_p_tr") or 0), float(ss.get("an_p_ca") or 0))
+    neu = (float(taktik["aktien"]), float(taktik["anleihen"]), float(taktik["cash"]))
+    if any(abs(a - n) > 1e-9 for a, n in zip(alt, neu)):
+        ss.update(an_p_ak=neu[0], an_p_tr=neu[1], an_p_ca=neu[2])
+        _basis_aenderung()
+        _meldung(f"Aufteilung aus der Taktik übernommen: Aktien {ui.de(alt[0], 3)} → {ui.de(neu[0], 3)} %, Treasuries "
+                 f"{ui.de(alt[1], 3)} → {ui.de(neu[1], 3)} %, Cash {ui.de(alt[2], 3)} → {ui.de(neu[2], 3)} %.")
+        b_ = budget(ss)
+        if b_["rest_t"] < -0.5:
+            _meldung(f"Achtung: Die Treasuries ({ui.de(b_['inv_t'], 0)} USD) sind jetzt grösser als das Treasury-Budget "
+                     f"({ui.de(b_['budget_t'], 0)} USD) – Beträge der Treasuries anpassen.")
+    df = ss["an_aktien"]
+    ist, summe = sektor_ist(df)
+    anteile, fehlen = taktik_anteile(ist, taktik)
+    if not anteile:
+        _meldung("Taktik ohne Sektorgewichte oder noch keine Aktien – nichts übernommen.")
+        return
+    b = budget(ss)
+    ziel_summe = b["budget_a"] if b["budget_a"] > 0 else summe
+    ss["an_aktien"] = _aktien_df(sektor_skalieren(df, anteile, ziel_summe, _basis(ss)))
+    for k in ("an_ak_ver", "an_form_ver", "an_sek_ver"):
+        ss[k] = ss.get(k, 0) + 1
+    ss.pop("an_sek_vorschlag", None)
+    b2 = budget(ss)
+    _meldung(f"Sektorgewichte der Taktik übernommen ({taktik.get('quelle', 'Taktik')}): Aktien {ui.de(summe_vorher, 0)} → "
+             f"{ui.de(b2['inv_a'], 0)} USD, Rest im Aktienbudget {ui.de(b2['rest_a'], 0)} USD."
+             + (f" Ohne Titel im Portfolio: {', '.join(fehlen)} – die übrigen Sektoren wurden auf 100 % hochgerechnet; dafür Titel "
+                "hinzufügen und nochmals übernehmen." if fehlen else ""))
+
+
+def _sek_form(sfx: str, aktion: str, ziele: dict, taktik: dict | None = None):
+    """Formular «Sektorgewichtung» abgeschickt: anwenden, Ziele der Sektorallokation einsetzen, Taktik übernehmen oder auf Ist
+    zurücksetzen."""
     ss = st.session_state
     ss["an_sek_ver"] = ss.get("an_sek_ver", 0) + 1
     if aktion == "ist":
         ss.pop("an_sek_vorschlag", None)
+        return
+    if aktion == "taktik":
+        if taktik:
+            _sek_taktik(taktik)
         return
     df = ss["an_aktien"]
     ist, summe = sektor_ist(df)
@@ -1573,8 +1635,13 @@ def _sek_form(sfx: str, aktion: str, ziele: dict):
         return
     zeilen = ss.get("an_sek_zeilen") or []
     neu = {s: v for s, v in zeilen}
+    quote = float(ss.get("an_p_ak") or 0)
     for i, w in ((ss.get(f"an_sek_ed{sfx}") or {}).get("edited_rows") or {}).items():
-        if int(i) < len(zeilen) and "Neu %" in w:
+        if int(i) >= len(zeilen):
+            continue
+        if "Neu % Gesamt" in w and quote > 0 and _num(w["Neu % Gesamt"]) is not None:   # Update 26: wie in der Taktik
+            neu[zeilen[int(i)][0]] = _num(w["Neu % Gesamt"]) / quote * 100
+        elif "Neu %" in w:
             neu[zeilen[int(i)][0]] = _num(w["Neu %"])
     neu = {s: v for s, v in neu.items() if s in ist}
     if not ist:
@@ -2242,16 +2309,26 @@ def _sektor_bereich(ctx, eigene_ansicht: bool = False):
         for t, s, b_ in zip(df["Ticker"], df["Sektor"], df["Betrag USD"]):
             if _txt(t).strip() and (_num(b_) or 0) > 0:
                 titel.setdefault(_sektor_von(s), []).append((_txt(t).strip(), _num(b_)))
+        al = ctx.alloc
+        t_sek = {r["sektor"]: float(r["gewicht"]) for _, r in al["sektoren"].iterrows()}
+        taktik = dict(aktien=float(al["aktien"]), anleihen=float(al["anleihen"]), cash=float(al["cash"]), sektoren=t_sek,
+                      quelle=al.get("quelle_txt", "Taktik"))
+        quote = float(ss.get("an_p_ak") or 0)
+        kap = _num(ss.get("an_kap_txt")) or 0.0
         zeilen, start = [], []
         for s, p in ist.items():
             tt = sorted(titel.get(s, []), key=lambda x: -x[1])
             ws = sum(w for _, w in tt)
             neu = (vs["werte"].get(s, 0.0) if vs else round(p, 3))
             start.append((s, neu))
+            t_g = t_sek.get(s)
             zeilen.append({"Sektor": s, "Titel (Anteil im Sektor)": " · ".join(f"{t} {ui.de(w / ws * 100, 0)} %" for t, w in tt),
-                           "Ist %": round(p, 3), "Index %": round(index.get(s), 3) if index.get(s) is not None else None,
+                           "Ist %": round(p, 3), "Ist % Gesamt": round(ws / kap * 100, 3) if kap else None,
+                           "Index %": round(index.get(s), 3) if index.get(s) is not None else None,
                            "Ziel %": round(ziele_sa[s], 3) if ziele_sa.get(s) is not None else None,
-                           "Ist − Ziel (Pp.)": round(p - ziele_sa[s], 3) if ziele_sa.get(s) is not None else None, "Neu %": neu})
+                           "Taktik % Gesamt": round(t_g, 3) if t_g is not None else None,
+                           "Ist − Ziel (Pp.)": round(p - ziele_sa[s], 3) if ziele_sa.get(s) is not None else None, "Neu %": neu,
+                           "Neu % Gesamt": round(neu * quote / 100, 3)})
         ss["an_sek_zeilen"] = start
         fehlen = [s for s in C.SEKTOREN if s not in ist and (ziele.get(s) or 0) > 0]
         b = budget(ss)
@@ -2266,8 +2343,17 @@ def _sektor_bereich(ctx, eigene_ansicht: bool = False):
         skey = f"{ss.get('an_ver', 0)}.{ss.get('an_ak_ver', 0)}.{ss.get('an_sek_ver', 0)}"
         with st.form("an_sek_form", border=False, enter_to_submit=False):
             st.data_editor(pd.DataFrame(zeilen), hide_index=True, width="stretch", key=f"an_sek_ed{skey}", num_rows="fixed",
-                           disabled=["Sektor", "Titel (Anteil im Sektor)", "Ist %", "Index %", "Ziel %", "Ist − Ziel (Pp.)"],
+                           disabled=["Sektor", "Titel (Anteil im Sektor)", "Ist %", "Ist % Gesamt", "Index %", "Ziel %",
+                                     "Taktik % Gesamt", "Ist − Ziel (Pp.)"],
                            column_config={
+                               "Ist % Gesamt": st.column_config.NumberColumn(format="%.3f %%", help="% des Kapitals"),
+                               "Taktik % Gesamt": st.column_config.NumberColumn(
+                                   format="%.3f %%", help=f"Sektor-Zielgewicht der Taktik in % des Vermögens ({taktik['quelle']}, "
+                                                          f"Aktien {ui.de(taktik['aktien'], 3)} %)"),
+                               "Neu % Gesamt": st.column_config.NumberColumn(
+                                   min_value=0.0, max_value=100.0, step=0.001, format="%.3f",
+                                   help=f"Wie in der Taktik: % des Gesamtportfolios = Neu % × Aktien {ui.de(quote, 3)} %. "
+                                        "Hier eintippen geht auch – gilt dann statt «Neu %»."),
                                "Titel (Anteil im Sektor)": st.column_config.TextColumn(width="large"),
                                "Ist %": st.column_config.NumberColumn(format="%.3f %%"),
                                "Index %": st.column_config.NumberColumn(format="%.3f %%", help="S&P-500-Gewicht (Sektorallokation)"),
@@ -2287,14 +2373,23 @@ def _sektor_bereich(ctx, eigene_ansicht: bool = False):
                      else f"ganzes Aktienbudget ({ui.de(b['budget_a'], 0)} USD)",
                      help="«Ganzes Aktienbudget» verteilt Kapital × Aktien-% nach den Sektoranteilen – so lässt sich das "
                           "Budget voll investieren, ohne die Struktur zu ändern.")
-            k1, k2, k3, _ = st.columns([1.2, 1.5, 1, 0.8])
+            k1, k4, k2, k3 = st.columns([1.1, 1.5, 1.4, 0.9])
             k1.form_submit_button("Sektorgewichte anwenden", type="primary", icon=":material/tune:", width="stretch",
                                   on_click=_sek_form, args=(skey, "anwenden", ziele))
+            k4.form_submit_button(f"Gewichtung der Taktik übernehmen (Aktien {ui.de(taktik['aktien'], 0)} %)",
+                                  icon=":material/donut_large:", width="stretch", on_click=_sek_form,
+                                  args=(skey, "taktik", ziele, taktik),
+                                  help=f"In einem Schritt: Aktien/Treasuries/Cash = {ui.de(taktik['aktien'], 3)} / "
+                                       f"{ui.de(taktik['anleihen'], 3)} / {ui.de(taktik['cash'], 3)} % und die Sektor-Zielgewichte "
+                                       f"der Taktik ({taktik['quelle']}); die Aktien werden aufs ganze Aktienbudget verteilt.")
             k2.form_submit_button("Ziele der Sektorallokation einsetzen", icon=":material/target:", width="stretch",
                                   on_click=_sek_form, args=(skey, "ziel", ziele),
                                   help="Füllt «Neu %» mit den Zielen (ohne Zielzahl: Indexgewicht) – angewendet wird erst danach")
             k3.form_submit_button("Auf Ist zurücksetzen", icon=":material/restart_alt:", width="stretch",
                                   on_click=_sek_form, args=(skey, "ist", ziele))
+        if abs(quote - taktik["aktien"]) > 1e-6:
+            st.caption(f"Aktien in diesem Portfolio {ui.de(quote, 3)} %, in der Taktik {ui.de(taktik['aktien'], 3)} % – "
+                       "«Gewichtung der Taktik übernehmen» setzt auch die Aufteilung.")
         st.caption("Wirkt auf die übernommene Eingabe oben – offene Änderungen in der Aktien-Tabelle zuerst übernehmen. "
                    + (f"Ohne Titel: {', '.join(f'{s} (Ziel {ui.de(ziele[s], 3)} %)' for s in fehlen)} – dafür oben Titel "
                       "hinzufügen." if fehlen else "Alle Sektoren mit Zielgewicht sind vertreten."))
