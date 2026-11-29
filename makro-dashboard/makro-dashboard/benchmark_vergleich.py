@@ -542,7 +542,9 @@ def seite_benchmark(ctx, fred: dict, lade_kurse):
     bt = "" if dat["realisiert"] else A.BT      # Rückblick mit heutigen Gewichten = Backtest (Look-ahead)
     kpis = [
         ("Unser Portfolio", _usd(float(wert_p.iloc[-1])), f"Start {_usd(start)} · {A._pct(g_p, 2, True)}"),
-        ("Benchmark-Portfolio", _usd(float(wert_b.iloc[-1])), f"gleicher Start · {A._pct(g_b, 2, True)}"),
+        ("Benchmark-Portfolio", _usd(float(wert_b.iloc[-1])), f"gleicher Start · {A._pct(g_b, 2, True)} im Zeitraum = ½ S&P 500 "
+                                                               f"{A._pct(float((1 + bf['r_spy']).prod() - 1) * 100, 2, True)} + ½ "
+                                                               f"Treasuries {A._pct(float((1 + bf['r_govt']).prod() - 1) * 100, 2, True)}"),
         ("Mehrrendite" + bt, f"<span style='color:{_farbe(g_p - g_b)}'>{ui.de(g_p - g_b, 2, True)} Pp.</span>",
          f"{_usd(float(wert_p.iloc[-1] - wert_b.iloc[-1]))} · IPS-Ziel {ui.de(ctx.ips.get('rendite_rel'), 1, True)} Pp. p.a."),
         ("Active Share (Aktien)", f"<span style='color:{ui.FARBE['Grün'] if as_wert is not None and lo_as <= as_wert <= hi_as else ui.FARBE['Rot']}'>"
@@ -841,9 +843,37 @@ def _bereich_benchmark_portfolio(ctx, fred, zus, basis, R):
                         "Anteil gesamt": f"{ui.de(w_ * C.BENCHMARK['anleihen'], 3)} %",
                         "Betrag": _usd(w_ * C.BENCHMARK["anleihen"] / 100 * total),
                         "Rendite heute": f"{ui.de(P.kurve_rendite(k, float(T)), 2)} %" if k else "–"} for T, w_ in mix.items()])
-    with st.expander(f"Treasury-Teil der Benchmark ({ctx.einst.get('bond_benchmark') or C.BOND_BENCHMARK_DEFAULT})"):
-        st.dataframe(tr, hide_index=True, width="stretch")
-        st.caption("Laufzeitmix als Näherung an den Treasury-Index (Rendite und Risiko der Benchmark kommen vom ETF in den Einstellungen).")
+    st.markdown(f"**Treasury-Teil der Benchmark** · {_usd(total * C.BENCHMARK['anleihen'] / 100)} im Laufzeitmix "
+                f"«{ctx.einst.get('bond_benchmark') or C.BOND_BENCHMARK_DEFAULT}»")
+    try:
+        import anleihen as AN
+
+        k_ = AN.kurve(fred)
+        df_b = AN.bench_tabelle(k_, ctx.einst.get("bond_benchmark") or C.BOND_BENCHMARK_DEFAULT,
+                                total * C.BENCHMARK["anleihen"] / 100, ctx.szdef, ctx.szen) if len(k_) >= 5 else pd.DataFrame()
+    except Exception:  # noqa: BLE001
+        df_b = pd.DataFrame()
+    if len(df_b):
+        kb_ = AN.kennzahlen_kurz(df_b)
+        mb_ = AN.mix_anleihen(df_b, ctx.szdef)
+        ui.kopf_kpis([("Ø Rendite", f"{ui.de(kb_['rendite'], 2)} %", f"Duration {ui.de(kb_['duration'], 2)} J. · Konvexität "
+                                                                      f"{ui.de(kb_['konv'], 1)}"),
+                      ("DV01", _usd(kb_["dv01"]), "Wertverlust je +1 bp"),
+                      ("Zinsertrag bis 28.02.", _usd(kb_["kupons"]), f"Ø Restlaufzeit {ui.de(kb_['restlaufzeit'], 1)} J."),
+                      ("Erwartete Rendite 1 Mt.", f"{ui.de(mb_['erw'], 2, True)} %",
+                       " · ".join(f"{(ctx.szdef[s_].get('kurz') or s_)} {ui.de(mb_[f'r_{s_}'], 2, True)} %" for s_ in ctx.szdef))])
+        tr = pd.DataFrame({"Laufzeit": df_b["T"].map(lambda x: f"{x:g} J."), "Anteil Treasury-Teil": df_b["gewicht"].map(lambda x: f"{ui.de(x, 0)} %"),
+                           "Anteil gesamt": (df_b["gewicht"] * C.BENCHMARK["anleihen"] / 100).map(lambda x: f"{ui.de(x, 3)} %"),
+                           "Betrag": df_b["betrag"].map(_usd), "Rendite heute": df_b["y"].map(lambda x: f"{ui.de(x, 2)} %"),
+                           "Mod. Duration": df_b["D"].map(lambda x: f"{ui.de(x, 2)} J."),
+                           "Konvexität": df_b["konv"].map(lambda x: ui.de(x, 1)), "DV01": df_b["dv01"].map(_usd),
+                           "Zinsertrag bis 28.02.": df_b["kupons_sim"].map(_usd),
+                           **{f"Rendite 1 Mt. {ctx.szdef[s_].get('kurz') or s_}": df_b[f"r_{s_}"].map(lambda x: f"{ui.de(x, 2, True)} %")
+                              for s_ in ctx.szdef}})
+    st.dataframe(tr, hide_index=True, width="stretch")
+    st.caption("Benchmark-Treasuries nachgebaut als Par-Anleihen auf den Stützstellen des Laufzeitmixes (Einstellungen), gleiche "
+               "Formeln wie für unsere Anleihen (Analyse → Anleihen & Cash). Die Wertentwicklung der Benchmark rechnet mit dem "
+               f"ETF der Einstellungen ({A.NEUTRAL_PROXY}); den genauen Treasury-Index der Dozenten-App kennen wir nicht.")
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         tab.to_excel(xw, sheet_name="Benchmark Aktien", index=False)

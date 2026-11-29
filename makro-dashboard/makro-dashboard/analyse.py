@@ -625,7 +625,8 @@ def rechne(pos: pd.DataFrame, cash: float, total: float, hist: dict, neutral: di
             andere = r_p - R[t] * gew[t]
             einzel[t]["korr_rest"] = float(np.corrcoef(R[t], andere)[0, 1]) if andere.std() > 0 else np.nan
     titel = titelrisiko(hist, gew_a, sektor_von) if sektor_von and gew_a else None
-    return dict(R=R, rf=rf, r_p=r_p, r_n=r_n, r_s=r_s, r_a=r_a, r_b=r_b, k=k, as_=as_, einzel=einzel, gew=gew, gew_a=gew_a, cash=c, start=start,
+    k_tr = kennzahlen(R[NEUTRAL_PROXY], rf, r_s) if NEUTRAL_PROXY in R.columns else {}     # Treasury-Teil der Benchmark allein
+    return dict(k_tr=k_tr, R=R, rf=rf, r_p=r_p, r_n=r_n, r_s=r_s, r_a=r_a, r_b=r_b, k=k, as_=as_, einzel=einzel, gew=gew, gew_a=gew_a, cash=c, start=start,
                 titel=titel,
                 fuell=fuell, beitrag=risikobeitraege(R, gew), beitrag_a=risikobeitraege(R, gew_a) if gew_a else pd.Series(dtype=float))
 
@@ -1236,6 +1237,8 @@ def _treasury_kennzahlen(ctx, fred: dict, ss):
         k8 = AN.kpis_kurz(kz, bench=bench, konv_b=m_b["konv"])
         ui.kopf_kpis(k8[:4])
         ui.kopf_kpis(k8[4:])
+        kap_ = _num(ss.get("an_kap_txt")) or C.STARTKAPITAL
+        AN.zeige_vergleich_bench(ctx, fred, df, kap_ * C.BENCHMARK["anleihen"] / 100)
         if (df["art"].str.startswith("nur Laufzeitband")).any():
             st.caption("Zeilen nur mit Laufzeitband zählen als Par-Anleihe in der Bandmitte (ohne Kupontermine und Marchzins) – "
                        "für genaue Werte Kupon und Fälligkeit ergänzen.")
@@ -3126,7 +3129,9 @@ def _seite_vergleich(ctx, tab: dict, gs: pd.DataFrame, fred: dict, lade_kurse):
                                                                       if key == "active_share" else "")))
     zeilen += [
         _z("Duration Treasuries", {i: f"{ui.de(zusatz[i]['dur'], 1)} J." if zusatz[i]["dur"] else "–" for i in erg},
-           f"ETF-Näherung · Taktik {ui.de(ctx.alloc['duration'], 1)} J."),
+           f"ETF-Näherung · Taktik {ui.de(ctx.alloc['duration'], 1)} J.",
+           {BENCH: f"{ui.de(ctx.bond.get('duration'), 1)} J.", "Neutral (IPS)": f"{ui.de(ctx.bond.get('duration'), 1)} J.",
+            "S&P 500": "–"}),
         _z("Regeln", {i: (f"{sum(1 for s_, _ in zusatz[i]['checks'] if s_ == L.ROT)} Verstösse"
                           if any(s_ == L.ROT for s_, _ in zusatz[i]["checks"]) else "ok")
                       + (f", {sum(1 for s_, _ in zusatz[i]['checks'] if s_ == L.GELB)} Hinweise"
@@ -3667,7 +3672,9 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
         ("Sharpe Ratio (Backtest)", _zahl(kv.get("sharpe")),
          f"± {_zahl(kv.get('sharpe_se'))} Unsicherheit · Benchmark {_zahl(kb.get('sharpe'))} · Aktienteil {_zahl(ka.get('sharpe'))} · "
          f"neutral {_zahl(kn.get('sharpe'))} · S&P 500 {_zahl(ks.get('sharpe'))}"),
-        ("Rendite p.a. (Backtest)", _pct(kv.get("rendite"), 1, True), f"Benchmark {_pct(kb.get('rendite'), 1, True)} → "
+        ("Rendite p.a. (Backtest)", _pct(kv.get("rendite"), 1, True), f"Benchmark {_pct(kb.get('rendite'), 1, True)} "
+                                                                       f"(S&P 500 {_pct(ks.get('rendite'), 1, True)}, Treasuries "
+                                                                       f"{NEUTRAL_PROXY} {_pct(erg['k_tr'].get('rendite'), 1, True)}) → "
                                                                        f"{_pp(kv.get('mehr_bench'))} · "
                                                                        f"Aktienteil {_pct(ka.get('rendite'), 1, True)}"),
         ("Volatilität p.a. (historisch)", _ampel(_pct(kv.get("vola")), (kv.get("vola") or 0) <= float(ips_.get("vola_max") or 99)),
@@ -3776,6 +3783,14 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
         st.dataframe(vgl_df, hide_index=True, width="stretch",
                      column_config={"Bedeutung": st.column_config.TextColumn(width="large")})
         st.caption(BACKTEST_TEXT)
+        if kv.get("von") is not None:
+            g_ = lambda r_: float((1 + r_).prod() - 1) * 100  # noqa: E731
+            st.caption(f"**Benchmark zerlegt** ({kv['von']:%d.%m.%Y} – {kv['bis']:%d.%m.%Y}, im Zeitraum / p.a.): S&P 500 (SPY, inkl. "
+                       f"Dividenden) {_pct(g_(erg['r_s']), 1, True)} / {_pct(ks.get('rendite'), 1, True)} · Treasuries "
+                       f"({NEUTRAL_PROXY}, inkl. Kupons) {_pct(g_(erg['R'][NEUTRAL_PROXY]), 1, True)} / "
+                       f"{_pct(erg['k_tr'].get('rendite'), 1, True)} → Benchmark 50/50, täglich zurückgesetzt, "
+                       f"{_pct(g_(erg['r_b']), 1, True)} / {_pct(kb.get('rendite'), 1, True)}. Der Treasury-ETF ist unter "
+                       "«Einstellungen» wählbar.")
         R.h("Kennzahlen im Vergleich")
         R.text("Vorauswahl = ganzes Portfolio (Aktien, Treasuries, Cash" + (", offenes Budget als Index" if erg["fuell"] else "")
                + ") · Aktienteil = nur eure Titel, auf 100 % hochgerechnet · Benchmark = Strategie des Dozenten 50 % S&P 500 / 50 % "

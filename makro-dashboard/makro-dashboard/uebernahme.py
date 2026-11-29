@@ -117,10 +117,11 @@ def vorschlag(eingabe: dict, datum: pd.Timestamp, fred: dict, info_fn) -> tuple[
             kurs = round(P.preis(kupon, T, y), 4) if y is not None else None
             quelle = "Zinskurve FRED" if kurs is not None else "fehlt"
         nominal = math.floor(betrag / (kurs / 100) / 100) * 100 if kurs else None
+        mz = P.marchzins(nominal, kupon, faellig, datum) if nominal else 0.0
         zt.append({"Bezeichnung": _txt(r.get("Bezeichnung")) or treasury_name(kupon, faellig), "ISIN": _txt(r.get("ISIN")).upper(),
                    "Kupon %": kupon,
                    "Fälligkeit": faellig.date(), "Nominal USD": ui.de(nominal, 0) if nominal else "", "Kurs %": kurs,
-                   "Kurs-Quelle": quelle, "Betrag aus Vorauswahl": ui.de(betrag, 0), "Begründung": ""})
+                   "Marchzins USD": ui.de(mz, 0), "Kurs-Quelle": quelle, "Betrag aus Vorauswahl": ui.de(betrag, 0), "Begründung": ""})
     return pd.DataFrame(za), pd.DataFrame(zt), hinweise
 
 
@@ -149,8 +150,9 @@ def buchungen(aktien: pd.DataFrame, treas: pd.DataFrame, datum: pd.Timestamp, be
 
 
 def pruefen(ctx, aktien: pd.DataFrame, treas: pd.DataFrame, begr_alle: str, kapital: float, cash_frei: float,
-            bestand_wert: float) -> tuple[list[tuple[str, str]], bool]:
+            bestand_wert: float, datum: pd.Timestamp | None = None) -> tuple[list[tuple[str, str]], bool]:
     """(Meldungen [(Stufe, Text)], harte Fehler?)"""
+    import portfolio as P
     import sektoren as SK
 
     m, hart = [], False
@@ -173,9 +175,13 @@ def pruefen(ctx, aktien: pd.DataFrame, treas: pd.DataFrame, begr_alle: str, kapi
             hart = True
     w_a = float(sum((zahl(r["Stück"]) or 0) * (zahl(r["Kurs USD"]) or 0) for _, r in aktien.iterrows()))
     w_t = float(sum((zahl(r["Nominal USD"]) or 0) * (zahl(r["Kurs %"]) or 0) / 100 for _, r in treas.iterrows()))
-    rest = cash_frei - w_a - w_t
+    # Marchzins (Update 23): wird beim Kauf zusätzlich zum Clean-Kurs bezahlt und geht vom Cash ab
+    mz = float(sum(P.marchzins(zahl(r["Nominal USD"]) or 0, zahl(r["Kupon %"]) or 0, pd.Timestamp(r["Fälligkeit"]), datum)
+                   for _, r in treas.iterrows() if datum is not None and pd.notna(r.get("Fälligkeit"))))
+    rest = cash_frei - w_a - w_t - mz
     total = bestand_wert + cash_frei
-    m.append((L.ROT if rest < -1 else L.GRUEN, f"Investiert {ui.de(w_a + w_t, 0)} USD · Cash danach {ui.de(rest, 0)} USD"
+    m.append((L.ROT if rest < -1 else L.GRUEN, f"Investiert {ui.de(w_a + w_t, 0)} USD"
+              + (f" + Marchzins {ui.de(mz, 0)} USD" if mz else "") + f" · Cash danach {ui.de(rest, 0)} USD"
               + (" – mehr als verfügbar!" if rest < -1 else "")))
     if total > 0:
         alloc = ctx.alloc
@@ -269,7 +275,7 @@ def bereich(ctx, fred: dict, gespeichert: pd.DataFrame):
         if len(vor["treas"]):
             st.markdown(f"**Treasuries** · {len(vor['treas'])} Anleihen · Nominal, Kurs und Begründung änderbar")
             treas = st.data_editor(vor["treas"], hide_index=True, width="stretch", key=f"ue_t{v}",
-                                   disabled=["Kupon %", "Fälligkeit", "Kurs-Quelle", "Betrag aus Vorauswahl"],
+                                   disabled=["Kupon %", "Fälligkeit", "Marchzins USD", "Kurs-Quelle", "Betrag aus Vorauswahl"],
                                    column_config={"Nominal USD": st.column_config.TextColumn(help="z. B. 3'000'000"),
                                                   "Kurs %": st.column_config.NumberColumn(min_value=0.0, format="%.4f"),
                                                   "Kupon %": st.column_config.NumberColumn(format="%.3f"),
@@ -288,7 +294,7 @@ def bereich(ctx, fred: dict, gespeichert: pd.DataFrame):
             b = P.bewerte(pos, {}, fred, pd.Timestamp.today().normalize())
             bestand = float(b["wert"].sum()) if len(b) else 0.0
             cash_frei = kapital + cash_delta
-        meld, hart = pruefen(ctx, aktien, treas, begr, kapital, cash_frei, bestand)
+        meld, hart = pruefen(ctx, aktien, treas, begr, kapital, cash_frei, bestand, datum=pd.Timestamp(vor["datum"]))
         st.markdown("**Prüfung vor dem Buchen**")
         st.markdown("".join(f'<div class="karte-zeile"><span>{ui.badge(s_, {L.ROT: "Verstoss", L.GELB: "Hinweis", L.GRUEN: "ok"}[s_])}'
                             f'&nbsp; {t_}</span><span></span></div>' for s_, t_ in meld), unsafe_allow_html=True)

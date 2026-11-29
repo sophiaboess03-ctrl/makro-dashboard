@@ -69,20 +69,21 @@ def aktuell(fred: dict) -> dict | None:
 # ---------------------------------------------------------------------------
 # Realisierter Zins auf dem Cash des Portfolios (Transaktionen)
 # ---------------------------------------------------------------------------
-def _cash_fluss(tx: pd.DataFrame) -> pd.Series:
-    """Cash-Veränderung je Kalendertag aus den Transaktionen (Kauf −, Verkauf +)."""
+def _cash_fluss(tx: pd.DataFrame, bis: pd.Timestamp | None = None) -> pd.Series:
+    """Cash-Veränderung je Kalendertag (Kauf −, Verkauf +). Ab Update 23 aus portfolio.cash_fluss: inkl. Marchzins der
+    Treasuries, Kupons am Kupontermin und Rückzahlung bei Fälligkeit – so wird genau das Cash verzinst, das wirklich da ist."""
     if tx is None or not len(tx):
         return pd.Series(dtype=float)
-    betrag = tx["menge"] * tx["kurs"] / tx["klasse"].map(lambda k: 100 if k == "Treasury" else 1)
-    vz = tx["art"].map(lambda a: -1.0 if a == "Kauf" else 1.0)
-    return (betrag * vz).groupby(pd.to_datetime(tx["datum"]).dt.normalize()).sum().sort_index()
+    import portfolio as P
+
+    return P.cash_fluss(tx, bis)
 
 
 def zins_reihe(tx: pd.DataFrame, kapital: float, fred: dict, bis: pd.Timestamp | None = None,
                marge: float = MARGE) -> pd.DataFrame:
     """Tageszeilen ab dem ersten Trade: cash (vor Zins), satz (% netto), zins_tag, aufgelaufen (Monat, noch nicht
     gutgeschrieben), gutgeschrieben (kumuliert), zins_total (gutgeschrieben + aufgelaufen)."""
-    fluss = _cash_fluss(tx)
+    fluss = _cash_fluss(tx, bis)
     if not len(fluss):
         return pd.DataFrame(columns=["cash", "satz", "zins_tag", "aufgelaufen", "gutgeschrieben", "zins_total"])
     start = fluss.index.min()

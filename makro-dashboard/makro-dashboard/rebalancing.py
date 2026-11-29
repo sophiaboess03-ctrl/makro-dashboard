@@ -81,9 +81,12 @@ def bestand(ctx, fred: dict, lade_kurse, datum: pd.Timestamp | None = None) -> d
     kurse = lade_kurse(ticker)[0] if ticker else {}
     pos, cash_delta, real = P.positionen(tx)
     b = P.bewerte(pos, kurse, fred, datum)
-    kupons = float(b["zins"].sum()) if len(b) else 0.0
+    # Update 23: Kupons sind am Kupontermin schon im Cash (cash_delta, ebenso der bezahlte Marchzins); «zins» der Treasuries
+    # ist der aufgelaufene Stückzins – Teil des Werts, aber kein Cash.
+    kupons = float(sum(p_.get("kupons_erhalten", 0.0) for p_ in pos.values()))
+    stueckzins = float(b["zins"].sum()) if len(b) else 0.0
     zins = CZ.zins_bis(tx, kapital, fred, datum)
-    cash = float(kapital + cash_delta + zins + kupons)
+    cash = float(kapital + cash_delta + zins)
     ak = b[b["klasse"] == "Aktie"].copy() if len(b) else pd.DataFrame(columns=["ticker", "name", "sektor", "menge", "kurs", "wert"])
     for i, r in ak.iterrows():
         if _txt(r.get("sektor")) not in C.SEKTOREN or not _txt(r.get("name")):
@@ -94,8 +97,9 @@ def bestand(ctx, fred: dict, lade_kurse, datum: pd.Timestamp | None = None) -> d
                 ak.at[i, "name"] = info.get("name", "")
     tr = b[b["klasse"] == "Treasury"].copy() if len(b) else pd.DataFrame(
         columns=["ticker", "name", "kupon", "faelligkeit", "menge", "kurs", "wert", "duration", "restlaufzeit"])
-    total = float(ak["wert"].sum() + tr["wert"].sum()) + cash
+    total = float(ak["wert"].sum() + tr["wert"].sum()) + cash + stueckzins
     return dict(ak=ak.reset_index(drop=True), tr=tr.reset_index(drop=True), cash=cash, total=total, kupons=kupons, zins=zins,
+                stueckzins=stueckzins,
                 kapital=kapital, datum=datum, kurse=kurse, tx=tx, pos=pos)
 
 
@@ -584,6 +588,7 @@ def plan(ctx, B: dict, Z: dict, methode: str, tol: dict, opt: dict, analyse_eing
     df["ziel_menge"] = np.where(df["ziel_wert"] <= 0.5, 0.0, ziel_m)
     df["delta_menge"] = df["ziel_menge"] - df["ist_menge"]
     df["delta_wert"] = df["delta_menge"] * df["kurs"] * faktor
+    df["marchzins"] = _marchzins_trades(df, B["datum"])
     df["grund"] = [" · ".join(gruende.get(t, [])) for t in df["ticker"]]
     # Mindest-Handelsgrösse
     mini = float(opt.get("min_trade", 0.0)) / 100 * total
@@ -592,7 +597,8 @@ def plan(ctx, B: dict, Z: dict, methode: str, tol: dict, opt: dict, analyse_eing
     df.loc[klein & ~pflicht, ["ziel_menge", "delta_menge", "delta_wert"]] = [np.nan, 0.0, 0.0]
     df["ziel_menge"] = df["ziel_menge"].fillna(df["ist_menge"])
     df["art"] = np.where(df["delta_menge"] > 0, "Kauf", np.where(df["delta_menge"] < 0, "Verkauf", "–"))
-    cash_nach = B["cash"] - float(df["delta_wert"].sum())
+    df["marchzins"] = _marchzins_trades(df, B["datum"])
+    cash_nach = B["cash"] - float(df["delta_wert"].sum()) - float(df["marchzins"].sum())
     # Cash darf nicht negativ werden: grösste Käufe kürzen
     if cash_nach < 0:
         for i in df[df["delta_wert"] > 0].sort_values("delta_wert", ascending=False).index:
@@ -604,11 +610,21 @@ def plan(ctx, B: dict, Z: dict, methode: str, tol: dict, opt: dict, analyse_eing
             df.at[i, "delta_menge"] -= n
             df.at[i, "ziel_menge"] -= n
             df.at[i, "delta_wert"] = df.at[i, "delta_menge"] * df.at[i, "kurs"] * f
-            cash_nach = B["cash"] - float(df["delta_wert"].sum())
+            df["marchzins"] = _marchzins_trades(df, B["datum"])
+            cash_nach = B["cash"] - float(df["delta_wert"].sum()) - float(df["marchzins"].sum())
         df["art"] = np.where(df["delta_menge"] > 0, "Kauf", np.where(df["delta_menge"] < 0, "Verkauf", "–"))
     df["ziel_wert_ist"] = df["ziel_menge"] * df["kurs"] * faktor
     return dict(trades=df.reset_index(drop=True), info=gruende.get("_info", []), total=total, cash_nach=cash_nach,
                 methode=methode, tol=tol, opt=opt)
+
+
+def _marchzins_trades(df: pd.DataFrame, datum: pd.Timestamp) -> pd.Series:
+    """Marchzins je Trade (Kauf +, Verkauf −): bei Treasuries zahlt der Käufer zusätzlich den Stückzins (Update 23)."""
+    import portfolio as P
+
+    return pd.Series([P.marchzins(float(dm), float(k or 0), pd.Timestamp(f), datum)
+                      if kl == "Treasury" and f is not None and pd.notna(f) and dm else 0.0
+                      for kl, dm, k, f in zip(df["klasse"], df["delta_menge"], df["kupon"], df["faellig"])], index=df.index)
 
 
 # ---------------------------------------------------------------------------

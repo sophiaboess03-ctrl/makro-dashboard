@@ -281,36 +281,21 @@ def plan_aus_anleihen(df: pd.DataFrame) -> dict[float, float]:
 
 
 def kupon_termine(faellig: pd.Timestamp, von: pd.Timestamp, bis: pd.Timestamp) -> list[pd.Timestamp]:
-    """Kupontermine (halbjährlich, rückwärts ab Fälligkeit) im Intervall (von, bis]."""
-    out, d, n = [], pd.Timestamp(faellig), 0
-    while d > von and n < 80:
-        if d <= bis:
-            out.append(d)
-        n += 1
-        d = pd.Timestamp(faellig) - pd.DateOffset(months=6 * n)
-    return sorted(out)
+    """Kupontermine im Intervall (von, bis] – gleiche Rechnung wie der Portfolio-Tracker (portfolio.kupon_termine)."""
+    return P.kupon_termine(faellig, von, bis)
 
 
 def marchzins(nominal: float, kupon: float, faellig: pd.Timestamp, kauf: pd.Timestamp) -> float:
-    """Aufgelaufener Zins (Act/Act) seit dem letzten Kupon bis zum Kauftag."""
-    if not kupon or pd.isna(faellig) or kauf >= faellig:
-        return 0.0
-    n = 0
-    naechster = pd.Timestamp(faellig)
-    while naechster - pd.DateOffset(months=6) >= kauf and n < 80:
-        naechster = naechster - pd.DateOffset(months=6)
-        n += 1
-    letzter = naechster - pd.DateOffset(months=6)
-    tage = (naechster - letzter).days or 182
-    return nominal * kupon / 100 / 2 * (kauf - letzter).days / tage
+    """Marchzins (Act/Act) am Kauftag – gleiche Rechnung wie der Portfolio-Tracker (portfolio.marchzins). Update 23: Termine
+    immer ab Fälligkeit gerechnet (vorher verkettet → bei Monatsend-Anleihen wie 31.08. falscher letzter Kupon)."""
+    return P.marchzins(nominal, kupon, faellig, kauf)
 
 
 def anleihe_kz(k: dict, kupon: float, T: float, y: float, defs: dict, pw: dict) -> dict:
     """Kennzahlen einer Anleihe für 1 Monat: Duration, Konvexität, Carry, Roll-down (Kurve, gleicher Spread), Szenarien."""
     T = max(T, 1 / 365)
     D = P.mod_duration(kupon, T, y)
-    p0, pm, pp = P.preis(kupon, T, y), P.preis(kupon, T, y - 0.1), P.preis(kupon, T, y + 0.1)
-    konv = (pm + pp - 2 * p0) / (p0 * 0.001 ** 2) if p0 else 0.0
+    konv = P.konvexitaet(kupon, T, y)          # Update 23: auf den Dirty-Preis bezogen
     roll = D * ((y_bei(k, T) or y) - (y_bei(k, max(T - H, 1 / 12)) or y)) if T > H else 0.0
     kz = dict(D=D, konv=konv, carry=y / 12 if T > H else y * T, roll=roll)
     r = {sid: rendite_1m(kz, dy_szenario(T, defs[sid]["param"])) for sid in defs}
@@ -366,14 +351,125 @@ def anleihen_tabelle(treas: pd.DataFrame, k: dict, defs: dict, szen: pd.DataFram
         kz = anleihe_kz(k, kupon, T, y, defs, pw)
         nominal = betrag / (kurs / 100) if kurs else betrag
         kup = kupon_termine(faellig, kauf, ende) if pd.notna(faellig) else []
+        mz = marchzins(nominal, kupon, faellig, kauf) if pd.notna(faellig) else 0.0
         zeilen.append(dict(name=name, isin=isin, band=band, kupon=kupon, faellig=faellig, T=T, betrag=betrag, nominal=nominal,
-                           kurs=kurs, y=y, spread=(y - (y_bei(k, T) or y)) * 100, dv01=betrag * kz["D"] / 1e4,
+                           kurs=kurs, y=y, spread=(y - (y_bei(k, T) or y)) * 100, dv01=(betrag + mz) * kz["D"] / 1e4,
                            kupons_sim=nominal * kupon / 100 / 2 * len(kup), kupon_daten=", ".join(f"{d:%d.%m.%Y}" for d in kup),
-                           marchzins=marchzins(nominal, kupon, faellig, kauf) if pd.notna(faellig) else 0.0, art=art, **kz))
+                           marchzins=mz, art=art, **kz))
     df = pd.DataFrame(zeilen)
     if len(df):
         df["gewicht"] = df["betrag"] / df["betrag"].sum() * 100
     return df
+
+
+def bench_tabelle(k: dict, name: str, betrag: float, defs: dict, szen: pd.DataFrame, kauf: pd.Timestamp | None = None,
+                  ende: pd.Timestamp | None = None) -> pd.DataFrame:
+    """Treasury-Teil der Benchmark als Anleihen-Portfolio (Update 23): je Stützstelle des Laufzeitmixes (Einstellungen) eine
+    Par-Anleihe (Kupon = Kurvenrendite, Kurs 100) mit Gewicht × betrag – gleiche Spalten wie anleihen_tabelle, damit alle
+    Kennzahlen (Duration, Konvexität, DV01, Rendite, Szenarien) genau gleich gerechnet werden wie für unsere Anleihen.
+    Ein Index hält laufend Anleihen aller Kupontermine: Zinsertrag bis Saisonende = Rendite × Tage/365 (statt einzelner
+    Kupontermine), «Marchzins» = Ø Stückzins im Index ≈ ¼ Jahreskupon (Mittel über die Kuponperiode)."""
+    w = C.BOND_BENCHMARKS.get(name) or C.BOND_BENCHMARKS[C.BOND_BENCHMARK_DEFAULT]
+    heute = pd.Timestamp.today().normalize()
+    kauf = kauf or max(pd.Timestamp(C.SIMULATION_START), heute)
+    ende = ende or pd.Timestamp(C.SIMULATION_ENDE)
+    pw = {sid: float(szen.loc[sid, "p"]) / 100 for sid in defs}
+    tage = max((ende - kauf).days, 0)
+    zeilen = []
+    for T, g in w.items():
+        if g <= 0:
+            continue
+        T = float(T)
+        y = y_bei(k, T) or 4.0
+        b_ = betrag * g
+        kz = anleihe_kz(k, y, T, y, defs, pw)
+        mz = b_ * y / 100 / 4
+        zeilen.append(dict(name=f"Benchmark {T:g} J.", isin="", band=A_band(T), kupon=y, faellig=pd.NaT, T=T, betrag=b_, nominal=b_,
+                           kurs=100.0, y=y, spread=0.0, dv01=(b_ + mz) * kz["D"] / 1e4, kupons_sim=b_ * y / 100 * tage / 365,
+                           kupon_daten="laufend (Index)", marchzins=mz, art=f"Benchmark-Stützstelle, Anteil {g * 100:.0f} %", **kz))
+    df = pd.DataFrame(zeilen)
+    if len(df):
+        df["gewicht"] = df["betrag"] / df["betrag"].sum() * 100
+    return df
+
+
+def A_band(T: float) -> str:
+    import analyse as A
+
+    return A.baender(T)
+
+
+def vergleich_bench(df_p: pd.DataFrame | None, df_b: pd.DataFrame, defs: dict, szen: pd.DataFrame | None = None,
+                    bestand: bool = False) -> pd.DataFrame:
+    """Unsere Treasuries neben den Treasuries der Benchmark – alle Kennzahlen gleich gerechnet."""
+    kp = kennzahlen_kurz(df_p) if df_p is not None and len(df_p) else None
+    kb = kennzahlen_kurz(df_b)
+    mp = mix_anleihen(df_p, defs) if kp else None
+    mb = mix_anleihen(df_b, defs) if kb else None
+
+    def z(name, f, a, b, diff=None, erkl=""):
+        return {"Kennzahl": name, "Unsere Treasuries": f(a) if a is not None else "–", "Benchmark-Treasuries": f(b) if b is not None else "–",
+                "Differenz": (diff(a, b) if diff else f(a - b)) if a is not None and b is not None else "–", "Bedeutung": erkl}
+    pct2 = lambda x: f"{ui.de(x, 2)} %"  # noqa: E731
+    jahre = lambda x: f"{ui.de(x, 2)} J."  # noqa: E731
+    g = lambda d, k_: d[k_] if d else None  # noqa: E731
+    zeilen = [
+        z("Betrag (Clean)", _usd, g(kp, "betrag"), g(kb, "betrag"), erkl="Benchmark = 50 % des Kapitals"),
+        z("Ø Kupon", pct2, g(kp, "kupon"), g(kb, "kupon"), erkl="Benchmark: Par-Anleihen, Kupon = Rendite"),
+        z("Ø Rendite (YTM)", pct2, g(kp, "rendite"), g(kb, "rendite"), lambda a, b: f"{ui.de((a - b) * 100, 0, True)} bp",
+          "betragsgewichtet"),
+        z("Mod. Duration", jahre, g(kp, "duration"), g(kb, "duration"), erkl="auf den Dirty-Preis bezogen"),
+        z("Konvexität", lambda x: ui.de(x, 1), g(kp, "konv"), g(kb, "konv")),
+        z("DV01 (je +1 bp)", _usd, g(kp, "dv01"), g(kb, "dv01"), erkl="Wertverlust bei +1 bp auf den jeweiligen Betrag, inkl. "
+                                                                    "Stückzins (Benchmark = 50 % des Kapitals)"),
+        z("Ø Restlaufzeit", jahre, g(kp, "restlaufzeit"), g(kb, "restlaufzeit")),
+        z("Kupons / Zinsertrag bis 28.02.", _usd, g(kp, "kupons"), g(kb, "kupons"),
+          erkl=("seit Kauf" if bestand else "Kupontermine") + " · Benchmark: laufender Zinsertrag eines Index"),
+        z("Marchzins", _usd, g(kp, "marchzins"), g(kb, "marchzins"),
+          erkl=("bezahlt" if bestand else "beim Kauf") + " · Benchmark: Ø Stückzins im Index (≈ ¼ Jahreskupon)"),
+        z("Erwartete Rendite 1 Mt. (Szenarien)", lambda x: f"{ui.de(x, 2, True)} %", g(mp, "erw"), g(mb, "erw"),
+          lambda a, b: f"{ui.de((a - b) * 100, 0, True)} bp", "Carry + Roll-down − Duration × Zinsänderung, gewichtet"),
+    ]
+    for sid, d_ in (defs or {}).items():
+        zeilen.append(z(f"Rendite 1 Mt. im Szenario {d_.get('kurz') or sid}", lambda x: f"{ui.de(x, 2, True)} %",
+                        g(mp, f"r_{sid}"), g(mb, f"r_{sid}"), lambda a, b: f"{ui.de((a - b) * 100, 0, True)} bp"))
+    return pd.DataFrame(zeilen)
+
+
+def zeige_vergleich_bench(ctx, fred: dict, df_p: pd.DataFrame | None, betrag_b: float, R=None, bestand: bool = False,
+                          offen: bool = False):
+    """Expander «Unsere Treasuries vs. Benchmark-Treasuries» (Analyse, Anleihen & Cash, Portfolio, Benchmark-Vergleich)."""
+    try:
+        k = kurve(fred)
+        if len(k) < 5:
+            return None
+        name = ctx.einst.get("bond_benchmark", C.BOND_BENCHMARK_DEFAULT)
+        df_b = bench_tabelle(k, name, betrag_b, ctx.szdef, ctx.szen)
+        if df_p is not None and len(df_p) and "erw" not in df_p.columns:      # Bestand: Szenario-Renditen je Anleihe ergänzen
+            pw = {sid: float(ctx.szen.loc[sid, "p"]) / 100 for sid in ctx.szdef}
+            df_p = df_p.copy()
+            extra = [anleihe_kz(k, float(z["kupon"]), max(float(z["T"]), 1 / 365), float(z["y"]), ctx.szdef, pw) for _, z in df_p.iterrows()]
+            for col in ["erw"] + [f"r_{sid}" for sid in ctx.szdef] + ["carry", "roll"]:
+                df_p[col] = [e_[col] for e_ in extra]
+        v = vergleich_bench(df_p, df_b, ctx.szdef, ctx.szen, bestand)
+    except Exception as e:  # noqa: BLE001
+        st.caption(f"Vergleich mit den Benchmark-Treasuries nicht möglich: {e}")
+        return None
+    with st.expander(f"Unsere Treasuries gegen die Treasuries der Benchmark ({name})", icon=":material/compare_arrows:",
+                     expanded=offen):
+        st.dataframe(v, hide_index=True, width="stretch", column_config={"Bedeutung": st.column_config.TextColumn(width="large")})
+        st.dataframe(pd.DataFrame({"Stützstelle": df_b["name"], "Anteil": df_b["gewicht"].map(lambda x: f"{ui.de(x, 0)} %"),
+                                   "Betrag": df_b["betrag"].map(_usd), "Rendite": df_b["y"].map(lambda x: f"{ui.de(x, 2)} %"),
+                                   "Mod. Duration": df_b["D"].map(lambda x: f"{ui.de(x, 2)} J."),
+                                   "Konvexität": df_b["konv"].map(lambda x: ui.de(x, 1)), "DV01": df_b["dv01"].map(_usd)}),
+                     hide_index=True, width="stretch")
+        st.caption("Benchmark-Treasuries nachgebaut als Par-Anleihen auf den Stützstellen des Laufzeitmixes (Einstellungen), "
+                   "bewertet auf der heutigen FRED-Kurve – gleiche Formeln wie für eure Anleihen. Der genaue Treasury-Index der "
+                   "Dozenten-App ist nicht bekannt; die Wertentwicklung der Benchmark rechnet mit dem ETF der Einstellungen.")
+    if R is not None:
+        R.h2("Unsere Treasuries gegen die Benchmark-Treasuries")
+        R.tabelle(v.drop(columns=["Bedeutung"]))
+    return v
 
 
 def mix_anleihen(df: pd.DataFrame, defs: dict) -> dict:
@@ -406,11 +502,8 @@ def stress_anleihen(df: pd.DataFrame, par: dict) -> float:
 
 
 def konvexitaet(kupon: float, T: float, y: float) -> float:
-    """Konvexität (Jahre²) numerisch aus dem Preis bei ±10 bp."""
-    if T <= 0:
-        return 0.0
-    p0, pm, pp = P.preis(kupon, T, y), P.preis(kupon, T, y - 0.1), P.preis(kupon, T, y + 0.1)
-    return (pm + pp - 2 * p0) / (p0 * 0.001 ** 2) if p0 else 0.0
+    """Konvexität (Jahre²) numerisch bei ±10 bp, bezogen auf den Dirty-Preis (portfolio.konvexitaet)."""
+    return P.konvexitaet(kupon, T, y)
 
 
 def kennzahlen_kurz(df: pd.DataFrame) -> dict | None:
@@ -464,9 +557,10 @@ def bestand_tabelle(b: pd.DataFrame, heute: pd.Timestamp | None = None, ende: pd
         kup = kupon_termine(fa, kauf, ende) if pd.notna(fa) else []
         zeilen.append(dict(betrag=float(z["wert"]), nominal=float(z["menge"]), kupon=kupon, T=T, y=y,
                            D=float(D) if D is not None and pd.notna(D) else 0.0, konv=konvexitaet(kupon, T, y),
-                           dv01=float(z["wert"]) * (float(D) if D is not None and pd.notna(D) else 0.0) / 1e4,
+                           dv01=(float(z["wert"]) + float(z.get("zins") or 0.0)) * (float(D) if D is not None and pd.notna(D) else 0.0) / 1e4,
                            kupons_sim=float(z["menge"]) * kupon / 100 / 2 * len(kup),
-                           marchzins=marchzins(float(z["menge"]), kupon, fa, kauf) if pd.notna(fa) else 0.0))
+                           marchzins=float(z["marchzins_bezahlt"]) if pd.notna(z.get("marchzins_bezahlt"))
+                           else (marchzins(float(z["menge"]), kupon, fa, kauf) if pd.notna(fa) else 0.0)))
     return pd.DataFrame(zeilen)
 
 
@@ -532,6 +626,8 @@ def bereich_analyse(ctx, fred: dict):
         k8 = kpis_kurz(kz_, kauf, ende, bench, konv_b=m_b["konv"])
         ui.kopf_kpis(k8[:4])
         R.kpis(k8[:4])
+    zeige_vergleich_bench(ctx, fred, df if len(df) else None,
+                          (b["kapital"] or C.STARTKAPITAL) * C.BENCHMARK["anleihen"] / 100, R=R, offen=True)
     if not ips["duration_min"] <= m_p["duration"] <= ips["duration_max"]:
         st.error(f"Die Duration liegt ausserhalb des IPS-Bands ({ui.de(ips['duration_min'], 0)}–{ui.de(ips['duration_max'], 0)} J.).")
     if a.get("duration") and abs(a["duration"] - m_p["duration"]) > 0.5:
@@ -884,7 +980,7 @@ def _cash_bereich(ctx, fred: dict, k: dict, b: dict, df: pd.DataFrame, kauf: pd.
                    "Cash nur so hoch halten, wie es IPS und Liquiditätsbedarf verlangen.")
     if kup:
         txt.append(f"**Kupons:** Bis {ende:%d.%m.%Y} zahlen eure Anleihen ≈ {_usd(kup)} Kupons aus. Sie landen im Cash und werden ab "
-                   "dann ebenfalls mit SOFR − 0,5 % verzinst (im Portfolio-Tracker noch als «Kuponerträge» gezeigt).")
+                   "dann ebenfalls mit SOFR − 0,5 % verzinst (im Portfolio-Tracker ab Update 23 am Kupontermin im Cash).")
     fed_ = [f"{m_['fed_sitzung']}" for m_ in C.MONATE if m_.get("fed_sitzung")]
     txt.append(f"**Annahmen:** Act/360 auf dem Cash am Tagesende, monatliche Gutschrift, keine Steuern und Transaktionskosten. "
                f"SOFR folgt der Fed: Veränderung gemäss Szenario-Parameter «Fed» ab dem Tag nach der Sitzung ({', '.join(fed_)}). "

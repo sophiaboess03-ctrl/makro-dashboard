@@ -3,6 +3,10 @@
 Aktien werden mit Yahoo-Finance-Kursen bewertet. Treasuries mit der aktuellen US-Zinskurve (FRED): Beim Kauf wird die
 Rendite aus dem bezahlten Kurs bestimmt und ihr Abstand zur Zinskurve festgehalten; bewertet wird mit
 «heutige Kurve + gleicher Abstand». Das ist eine Näherung, kein Händlerkurs.
+
+Treasuries (Update 23): Kurse sind Clean-Preise in % des Nominals. Beim Kauf wird zusätzlich der Marchzins (Act/Act seit dem
+letzten Kupon) vom Cash abgezogen, beim Verkauf gutgeschrieben; Kupons fliessen am Kupontermin ins Cash, bei Fälligkeit
+die Rückzahlung zu 100 %. Bewertung = Clean-Marktwert («wert») + aufgelaufener Stückzins heute («zins»).
 """
 from __future__ import annotations
 
@@ -47,6 +51,56 @@ def preis(kupon: float, T: float, y: float) -> float:
     return dirty - stueckzins
 
 
+def preis_dirty(kupon: float, T: float, y: float) -> float:
+    """Dirty-Preis (Barwert inkl. Stückzins) in % des Nominals."""
+    if T <= 0:
+        return 100.0
+    c, r = kupon / 100, y / 100
+    zt = _zeiten(T)
+    return sum(c / 2 * 100 * (1 + r / 2) ** (-2 * t) for t in zt) + 100 * (1 + r / 2) ** (-2 * zt[-1])
+
+
+def kupon_datum(faellig: pd.Timestamp, n: int) -> pd.Timestamp:
+    """n-ter Kupontermin vor der Fälligkeit (immer von der Fälligkeit aus gerechnet, nicht verkettet). Monatsend-Anleihen
+    (z. B. Fälligkeit 31.08. oder 30.11.) zahlen am Monatsletzten: 31.08. → 28./29.02. → 31.08."""
+    f = pd.Timestamp(faellig)
+    d = f - pd.DateOffset(months=6 * n)
+    if f.is_month_end:
+        d = d + pd.offsets.MonthEnd(0)
+    return d
+
+
+def kupon_termine(faellig: pd.Timestamp, von: pd.Timestamp, bis: pd.Timestamp) -> list[pd.Timestamp]:
+    """Kupontermine (halbjährlich, ab Fälligkeit rückwärts) im Intervall (von, bis]."""
+    if faellig is None or pd.isna(faellig):
+        return []
+    out, n = [], 0
+    while n < 80:
+        d = kupon_datum(faellig, n)
+        if d <= von:
+            break
+        if d <= bis:
+            out.append(d)
+        n += 1
+    return sorted(out)
+
+
+def marchzins(nominal: float, kupon: float, faellig: pd.Timestamp, datum: pd.Timestamp) -> float:
+    """Marchzins/Stückzins (Act/Act ICMA, wie bei US Treasuries): Kupon/2 × Tage seit dem letzten Kupon / Tage der Periode.
+    Am Kupontag selbst 0 (der Käufer erhält diesen Kupon nicht mehr)."""
+    if not kupon or faellig is None or pd.isna(faellig) or pd.isna(datum):
+        return 0.0
+    datum = pd.Timestamp(datum).normalize()
+    if datum >= pd.Timestamp(faellig):
+        return 0.0
+    n = 0
+    while kupon_datum(faellig, n + 1) > datum and n < 80:
+        n += 1
+    naechster, letzter = kupon_datum(faellig, n), kupon_datum(faellig, n + 1)
+    tage = (naechster - letzter).days or 182
+    return float(nominal) * kupon / 100 / 2 * (datum - letzter).days / tage
+
+
 def rendite(kupon: float, T: float, p: float) -> float:
     lo, hi = -5.0, 40.0
     for _ in range(100):
@@ -59,10 +113,19 @@ def rendite(kupon: float, T: float, p: float) -> float:
 
 
 def mod_duration(kupon: float, T: float, y: float) -> float:
+    """Modified Duration = −(1/P_dirty) × dP/dy (Update 23: bezogen auf den Dirty-Preis, vorher Clean → leicht zu hoch)."""
     if T <= 0:
         return 0.0
-    p0, p1, p2 = preis(kupon, T, y), preis(kupon, T, y - 0.01), preis(kupon, T, y + 0.01)
+    p0, p1, p2 = preis_dirty(kupon, T, y), preis_dirty(kupon, T, y - 0.01), preis_dirty(kupon, T, y + 0.01)
     return (p1 - p2) / (2 * p0 * 0.0001)
+
+
+def konvexitaet(kupon: float, T: float, y: float) -> float:
+    """Konvexität (Jahre²) = (1/P_dirty) × d²P/dy², numerisch bei ±10 bp."""
+    if T <= 0:
+        return 0.0
+    p0, pm, pp = preis_dirty(kupon, T, y), preis_dirty(kupon, T, y - 0.1), preis_dirty(kupon, T, y + 0.1)
+    return (pm + pp - 2 * p0) / (p0 * 0.001 ** 2) if p0 else 0.0
 
 
 def kurve_am(fred: dict, datum: pd.Timestamp) -> dict[float, float]:
@@ -105,33 +168,89 @@ def _betrag(r) -> float:
     return r["menge"] * r["kurs"] / (100 if r["klasse"] == "Treasury" else 1)
 
 
-def positionen(tx: pd.DataFrame, bis: pd.Timestamp | None = None) -> tuple[dict, float, float]:
-    """Gibt ({schlüssel: position}, cash, realisierter Gewinn) bis zum Datum zurück (gleitender Einstandskurs)."""
-    pos, cash, real = {}, None, 0.0
-    cash = 0.0
-    for _, r in tx.iterrows():
-        if bis is not None and r["datum"] > bis:
-            break
-        k = (r["klasse"], str(r["ticker"]).upper())
-        p = pos.setdefault(k, dict(klasse=r["klasse"], ticker=str(r["ticker"]).upper(), name=r["name"], sektor=r["sektor"],
-                                   menge=0.0, einstand=0.0, kupon=r["kupon"] or 0.0, faelligkeit=r["faelligkeit"],
-                                   kaufdatum=r["datum"], kaufkurs=r["kurs"]))
-        betrag = _betrag(r)
-        if r["art"] == "Kauf":
-            p["einstand"] += betrag
-            p["menge"] += r["menge"]
-            cash -= betrag
+def _lauf(tx: pd.DataFrame, bis: pd.Timestamp | None = None) -> tuple[dict, float, float, list]:
+    """Alle Bewegungen chronologisch: Transaktionen, Marchzins (Kauf −, Verkauf +), Kupons am Kupontermin (an den Bestand vom
+    Vortag – wer am Kupontag kauft, erhält ihn nicht, wer am Kupontag verkauft, schon) und Rückzahlung bei Fälligkeit.
+    Gibt (Positionen, Cash-Veränderung, realisierter Gewinn, [(Datum, Cash-Veränderung, Art)]) zurück."""
+    pos, cash, real, fluss = {}, 0.0, 0.0, []
+    if tx is None or not len(tx):
+        return pos, cash, real, fluss
+    ende = pd.Timestamp(bis).normalize() if bis is not None else max(pd.Timestamp.today().normalize(), tx["datum"].max())
+    ereignisse = [(r["datum"], 1, i, "tx", r) for i, (_, r) in enumerate(tx.iterrows()) if r["datum"] <= ende]
+    # Kupons und Rückzahlung je Treasury (Fälligkeit/Kupon aus der ersten Transaktion)
+    erste = {}
+    for _, r in tx[tx["klasse"] == "Treasury"].iterrows():
+        erste.setdefault(str(r["ticker"]).upper(), r)
+    for t, r in erste.items():
+        fa = r["faelligkeit"]
+        if pd.isna(fa):
+            continue
+        for d in kupon_termine(fa, r["datum"] - pd.Timedelta(days=1), min(ende, fa)):
+            ereignisse.append((d, 0, 0, "kupon", t))
+        if fa <= ende:
+            ereignisse.append((fa, 2, 0, "rueckzahlung", t))       # nach dem letzten Kupon und nach Trades am selben Tag
+    ereignisse.sort(key=lambda e: (e[0], e[1], e[2]))
+    for d, _, _, art, x in ereignisse:
+        if art == "tx":
+            r = x
+            k = (r["klasse"], str(r["ticker"]).upper())
+            p = pos.setdefault(k, dict(klasse=r["klasse"], ticker=str(r["ticker"]).upper(), name=r["name"], sektor=r["sektor"],
+                                       menge=0.0, einstand=0.0, kupon=r["kupon"] or 0.0, faelligkeit=r["faelligkeit"],
+                                       kaufdatum=r["datum"], kaufkurs=r["kurs"], marchzins_bezahlt=0.0, kupons_erhalten=0.0,
+                                       marchzins_erhalten=0.0))
+            treas = r["klasse"] == "Treasury"
+            if r["art"] == "Kauf":
+                betrag = _betrag(r)
+                mz = marchzins(r["menge"], p["kupon"], p["faelligkeit"], r["datum"]) if treas else 0.0
+                p["einstand"] += betrag
+                p["menge"] += r["menge"]
+                p["marchzins_bezahlt"] += mz
+                cash -= betrag + mz
+                fluss.append((d, -(betrag + mz), "Kauf"))
+            else:
+                menge = min(r["menge"], p["menge"])
+                anteil = menge / p["menge"] if p["menge"] else 0
+                kosten = p["einstand"] * anteil
+                erloes = menge * r["kurs"] / (100 if treas else 1)
+                mz = marchzins(menge, p["kupon"], p["faelligkeit"], r["datum"]) if treas else 0.0
+                real += erloes - kosten
+                p["einstand"] -= kosten
+                p["menge"] -= menge
+                p["marchzins_erhalten"] += mz
+                cash += erloes + mz
+                fluss.append((d, erloes + mz, "Verkauf"))
         else:
-            menge = min(r["menge"], p["menge"])
-            anteil = menge / p["menge"] if p["menge"] else 0
-            kosten = p["einstand"] * anteil
-            erloes = menge * r["kurs"] / (100 if r["klasse"] == "Treasury" else 1)
-            real += erloes - kosten
-            p["einstand"] -= kosten
-            p["menge"] -= menge
-            cash += erloes
-    pos = {k: v for k, v in pos.items() if v["menge"] > 1e-9}
-    return pos, cash, real
+            p = pos.get(("Treasury", x))
+            if not p or p["menge"] <= 1e-9:
+                continue
+            if art == "kupon":
+                z = p["menge"] * float(p["kupon"] or 0) / 100 / 2
+                if z:
+                    p["kupons_erhalten"] += z
+                    cash += z
+                    fluss.append((d, z, "Kupon"))
+            else:                                   # Rückzahlung zu 100 %
+                real += p["menge"] - p["einstand"]
+                cash += p["menge"]
+                fluss.append((d, p["menge"], "Rückzahlung"))
+                p["einstand"], p["menge"] = 0.0, 0.0
+    return pos, cash, real, fluss
+
+
+def positionen(tx: pd.DataFrame, bis: pd.Timestamp | None = None) -> tuple[dict, float, float]:
+    """Gibt ({schlüssel: position}, Cash-Veränderung, realisierter Gewinn) bis zum Datum zurück (gleitender Einstandskurs).
+    Cash-Veränderung inkl. Marchzins, Kupons und Rückzahlungen der Treasuries (Update 23)."""
+    pos, cash, real, _ = _lauf(tx, bis)
+    return {k: v for k, v in pos.items() if v["menge"] > 1e-9}, cash, real
+
+
+def cash_fluss(tx: pd.DataFrame, bis: pd.Timestamp | None = None) -> pd.Series:
+    """Cash-Veränderung je Kalendertag (Käufe/Verkäufe inkl. Marchzins, Kupons, Rückzahlungen) – Basis für den Zins auf Cash."""
+    fl = _lauf(tx, bis)[3]
+    if not fl:
+        return pd.Series(dtype=float)
+    s = pd.Series([b for _, b, _ in fl], index=pd.to_datetime([d for d, _, _ in fl]).normalize())
+    return s.groupby(level=0).sum().sort_index()
 
 
 def bewerte(pos: dict, kurse: dict, fred: dict, datum: pd.Timestamp) -> pd.DataFrame:
@@ -144,7 +263,8 @@ def bewerte(pos: dict, kurse: dict, fred: dict, datum: pd.Timestamp) -> pd.DataF
             kurs = float(s.iloc[-1]) if s is not None and len(s) else p["einstand"] / p["menge"]
             quelle = "Yahoo Finance" if s is not None and len(s) else "Einstandskurs (kein Kurs gefunden)"
             wert = p["menge"] * kurs
-            zeilen.append(dict(p, kurs=kurs, wert=wert, zins=0.0, rendite=None, duration=None, restlaufzeit=None, quelle=quelle))
+            zeilen.append(dict(p, kurs=kurs, wert=wert, zins=0.0, rendite=None, duration=None, restlaufzeit=None, quelle=quelle,
+                               marchzins_bezahlt=0.0, kupons_erhalten=0.0, marchzins_erhalten=0.0))
         else:
             T = max(0.0, (p["faelligkeit"] - datum).days / 365.25) if pd.notna(p["faelligkeit"]) else 0.0
             T0 = max(0.0, (p["faelligkeit"] - p["kaufdatum"]).days / 365.25) if pd.notna(p["faelligkeit"]) else 0.0
@@ -156,8 +276,7 @@ def bewerte(pos: dict, kurse: dict, fred: dict, datum: pd.Timestamp) -> pd.DataF
                 kurs, quelle = preis(kupon, T, y), "Zinskurve FRED (Näherung)"
             else:
                 y, kurs, quelle = y_kauf, p["kaufkurs"], "Einstandskurs"
-            tage = max(0, (datum - p["kaufdatum"]).days)
-            zins = p["menge"] * kupon / 100 * tage / 365.25  # vereinfachte Kuponerträge seit Kauf
+            zins = marchzins(p["menge"], kupon, p["faelligkeit"], datum)   # aufgelaufener Stückzins heute (Update 23)
             wert = p["menge"] * kurs / 100
             zeilen.append(dict(p, kurs=kurs, wert=wert, zins=zins, rendite=y, restlaufzeit=T,
                                duration=mod_duration(kupon, T, y) if y is not None else None, quelle=quelle))
@@ -180,6 +299,13 @@ def verlauf(tx: pd.DataFrame, kurse: dict, fred: dict, start_kapital: float) -> 
 # ---------------------------------------------------------------------------
 # Seite
 # ---------------------------------------------------------------------------
+def _gv(d: pd.DataFrame) -> pd.Series:
+    """Unrealisierter Gewinn/Verlust je Position inkl. Zinsen: Aktien Wert − Einstand; Treasuries Clean-Wert + Stückzins
+    + erhaltene Kupons − Einstand (clean) − bezahlter Marchzins + beim Teilverkauf erhaltener Marchzins."""
+    g = lambda c: d[c].fillna(0.0) if c in d.columns else 0.0  # noqa: E731
+    return d["wert"] + d["zins"] - d["einstand"] + g("kupons_erhalten") - g("marchzins_bezahlt") + g("marchzins_erhalten")
+
+
 def _usd(x, d=0):
     return "–" if x is None or (isinstance(x, float) and math.isnan(x)) else f"{ui.de(x, d)} USD"
 
@@ -270,7 +396,7 @@ def seite_portfolio(ctx, fred: dict, lade_kurse, markt_tab: pd.DataFrame | None)
         if len(b):
             d = b.copy()
             d["Gewicht"] = d["wert"] / total * 100
-            d["G/V"] = d["wert"] + d["zins"] - d["einstand"]
+            d["G/V"] = _gv(d)
             out = pd.DataFrame({
                 "Klasse": d["klasse"], "Titel": d["ticker"] + d["name"].map(lambda n: f" – {n}" if n else ""),
                 "Sektor": d["sektor"].fillna(""), "Menge / Nominal": d["menge"].map(lambda x: ui.de(x, 0)),
@@ -281,9 +407,15 @@ def seite_portfolio(ctx, fred: dict, lade_kurse, markt_tab: pd.DataFrame | None)
                                        for y, du in zip(d["rendite"], d["duration"])],
                 "Bewertung": d["quelle"]})
             st.dataframe(out, hide_index=True, width="stretch")
-            st.caption(f"Cash: {_usd(cash)} (davon Zins auf Cash {_usd(cash_zins)}) · realisierte Gewinne: {_usd(realisiert)} · "
-                       f"Kuponerträge (vereinfacht, seit Kauf): {_usd(zinsen)}. Treasuries: Näherung über die FRED-Zinskurve mit "
-                       "konstantem Abstand seit Kauf.")
+            tr_ = d[d["klasse"] == "Treasury"]
+            st.caption(f"Cash: {_usd(cash)} (davon Zins auf Cash {_usd(cash_zins)}"
+                       + (f", Kupons erhalten {_usd(float(tr_['kupons_erhalten'].sum()))}, Marchzins bezahlt "
+                          f"−{_usd(float(tr_['marchzins_bezahlt'].sum()))}" if len(tr_) else "")
+                       + f") · realisierte Gewinne: {_usd(realisiert)}"
+                       + (f" · Stückzins aufgelaufen (im Portfoliowert, noch nicht bezahlt): {_usd(zinsen)}" if len(tr_) else "")
+                       + ". Treasuries: Clean-Kurs über die FRED-Zinskurve mit konstantem Abstand seit Kauf (Näherung); Marktwert "
+                         "= Clean, der Stückzins kommt dazu. G/V der Treasuries = Clean-Wert + Stückzins + Kupons − Kaufpreis − "
+                         "bezahlter Marchzins (+ beim Verkauf erhaltener Marchzins).")
             if (d["klasse"] == "Treasury").any():          # Update 14: Kupons, Marchzins, Ø Restlaufzeit, Konvexität
                 import anleihen as AN
 
@@ -293,6 +425,7 @@ def seite_portfolio(ctx, fred: dict, lade_kurse, markt_tab: pd.DataFrame | None)
                     k8 = AN.kpis_kurz(kz_t, bestand=True)
                     ui.kopf_kpis(k8[:4])
                     ui.kopf_kpis(k8[4:])
+                    AN.zeige_vergleich_bench(ctx, fred, AN.bestand_tabelle(b), total * C.BENCHMARK["anleihen"] / 100, bestand=True)
             gross = d.sort_values("Gewicht", ascending=False).iloc[0]
             if gross["klasse"] == "Aktie" and gross["Gewicht"] > 10:
                 st.warning(f"Klumpenrisiko: {gross['ticker']} macht {ui.de(gross['Gewicht'], 3)} % des Portfolios aus.")
@@ -348,7 +481,7 @@ def seite_portfolio(ctx, fred: dict, lade_kurse, markt_tab: pd.DataFrame | None)
                               legend=dict(orientation="h", y=-0.15))
             fig.update_yaxes(title="Index (Start = 100)", gridcolor="#EEF0F3")
             ui.zeige(fig)
-            st.caption("Portfolio inkl. Cash und vereinfachter Kuponerträge; S&P 500 als Kursindex ohne Dividenden. "
+            st.caption("Portfolio inkl. Cash, Kupons und Stückzins; S&P 500 als Kursindex ohne Dividenden. "
                        "Vergleich mit dem Benchmark-Portfolio des Dozenten: Seite «Benchmark-Vergleich».")
         else:
             st.caption("Der Verlauf erscheint nach der ersten Transaktion.")
@@ -695,7 +828,7 @@ def transaktionen_pdf(liste: pd.DataFrame, b: pd.DataFrame, cash, total, kapital
                 [[z["klasse"], z["ticker"] + (f" - {z['name']}" if z["name"] else ""), z["sektor"] or "",
                   ui.de(z["menge"], 0), ui.de(z["kurs"], 2) + (" %" if z["klasse"] == "Treasury" else ""),
                   ui.de(z["wert"], 0), ui.de(z["wert"] / total * 100 if total else 0, 3) + " %",
-                  ui.de(z["wert"] + z["zins"] - z["einstand"], 0)] for _, z in b.iterrows()],
+                  ui.de(float(_gv(pd.DataFrame([z])).iloc[0]), 0)] for _, z in b.iterrows()],
                 (20, 70, 28, 30, 25, 35, 20, 40))
 
     titel(pdf, "Transaktionen mit Begründung")
@@ -706,7 +839,8 @@ def transaktionen_pdf(liste: pd.DataFrame, b: pd.DataFrame, cash, total, kapital
     pdf.ln(3)
     pdf.set_font("Helvetica", "", 7)
     pdf.multi_cell(0, 4, _t("Treasuries bewertet über die US-Zinskurve (FRED) mit konstantem Abstand seit Kauf (Näherung); Aktien "
-                            "mit Schlusskursen von Yahoo Finance. Kuponerträge vereinfacht. Stornierte Transaktionen sind "
+                            "mit Schlusskursen von Yahoo Finance. Marchzins beim Kauf vom Cash abgezogen, Kupons am Kupontermin im Cash, "
+                            "Stückzins aufgelaufen im Wert. Stornierte Transaktionen sind "
                             "aufgeführt, fliessen aber nicht in die Bewertung ein."))
     return bytes(pdf.output())
 
