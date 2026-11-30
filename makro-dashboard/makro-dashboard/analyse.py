@@ -1511,17 +1511,45 @@ def sektor_ist(df: pd.DataFrame) -> tuple[dict, float]:
     return ({s: w[s] / summe * 100 for s in reihe} if summe else {}), summe
 
 
-def anteil_im_sektor(df: pd.DataFrame) -> pd.Series:
+def auf_summe_runden(werte: list[float], stellen: int = 2, ziel: float = 100.0) -> list[float]:
+    """Update 28.1: Werte so auf `stellen` Nachkommastellen runden, dass die gerundeten Werte genau `ziel` ergeben
+    (Methode des grössten Rests: zuerst abrunden, die fehlenden Hundertstel an die Werte mit dem grössten Rest)."""
+    if not werte:
+        return []
+    f = 10 ** stellen
+    roh = [v * f for v in werte]
+    basis = [math.floor(x + 1e-9) for x in roh]
+    fehlt = int(round(ziel * f)) - sum(basis)
+    reihe = sorted(range(len(roh)), key=lambda i: roh[i] - basis[i], reverse=True)
+    for i in reihe[:max(0, fehlt)]:
+        basis[i] += 1
+    return [b / f for b in basis]
+
+
+def anteile_je_gruppe(werte: dict, gruppe_von: dict, stellen: int | None = None) -> dict:
+    """Anteil jedes Schlüssels an der Summe seiner Gruppe in % (Summe je Gruppe = 100 %). Mit `stellen` so gerundet, dass
+    jede Gruppe genau 100 ergibt. Werte ≤ 0 fehlen im Ergebnis."""
+    gruppen: dict = {}
+    for k, v in werte.items():
+        if v and v > 0:
+            gruppen.setdefault(gruppe_von.get(k), []).append(k)
+    out = {}
+    for ks in gruppen.values():
+        s = sum(werte[k] for k in ks)
+        roh = [werte[k] / s * 100 for k in ks]
+        for k, v in zip(ks, auf_summe_runden(roh, stellen) if stellen is not None else roh):
+            out[k] = v
+    return out
+
+
+def anteil_im_sektor(df: pd.DataFrame, stellen: int | None = 2) -> pd.Series:
     """Update 28: Anteil jedes Titels an seinem Sektor in % (Summe je Sektor = 100 %), aus dem Betrag USD.
-    Titel ohne bekannten Sektor bilden zusammen «Unbekannt». Index wie df; leere Zeilen / Betrag 0 → NaN."""
-    sek = [_sektor_von(s) for s in df["Sektor"]]
-    betr = [(_num(b_) or 0.0) if _txt(t).strip() else 0.0 for t, b_ in zip(df["Ticker"], df["Betrag USD"])]
-    summe: dict[str, float] = {}
-    for s, v in zip(sek, betr):
-        if v > 0:
-            summe[s] = summe.get(s, 0.0) + v
-    return pd.Series([v / summe[s] * 100 if v > 0 and summe.get(s) else np.nan for s, v in zip(sek, betr)],
-                     index=df.index, dtype=float)
+    Titel ohne bekannten Sektor bilden zusammen «Unbekannt». Index wie df; leere Zeilen / Betrag 0 → NaN.
+    Update 28.1: standardmässig auf 2 Stellen so gerundet, dass jeder Sektor genau 100,00 % ergibt (vorher z. B. 99,99 %)."""
+    sek = {i: _sektor_von(s) for i, s in zip(df.index, df["Sektor"])}
+    betr = {i: (_num(b_) or 0.0) if _txt(t).strip() else 0.0 for i, t, b_ in zip(df.index, df["Ticker"], df["Betrag USD"])}
+    a = anteile_je_gruppe(betr, sek, stellen)
+    return pd.Series([a.get(i, np.nan) for i in df.index], index=df.index, dtype=float)
 
 
 N_JE_SEKTOR, N_LISTE = 3, 10      # Update 28: Länge der Listen «grösste je Sektor» bzw. «grösste / kleinste / schwächste»
@@ -4179,12 +4207,8 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
 
         # Update 28: Anteil am eigenen Sektor (Sektor = 100 %), aus den Werten der eingegebenen Aktien
         _wa = pos[pos["klasse"] == "Aktie"].groupby("ticker")["wert"].sum() if len(pos) else pd.Series(dtype=float)
-        _sek_t = {t: _sektor_von(info.get(t, {}).get("sektor", "")) for t in _wa.index}
-        _sek_sum: dict[str, float] = {}
-        for t, v in _wa.items():
-            if v > 0:
-                _sek_sum[_sek_t[t]] = _sek_sum.get(_sek_t[t], 0.0) + float(v)
-        im_sektor = {t: float(v) / _sek_sum[_sek_t[t]] * 100 for t, v in _wa.items() if v > 0 and _sek_sum.get(_sek_t[t])}
+        im_sektor = anteile_je_gruppe({t: float(v) for t, v in _wa.items()},
+                                      {t: _sektor_von(info.get(t, {}).get("sektor", "")) for t in _wa.index}, 2)
         zeilen = []
         for _, z in pos.iterrows():
             t = z["ticker"]
