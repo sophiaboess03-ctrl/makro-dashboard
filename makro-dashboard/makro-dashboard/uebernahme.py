@@ -75,7 +75,7 @@ def treasury_name(kupon: float, faellig: pd.Timestamp) -> str:
     return f"UST {ui.de(kupon, 3)} % {faellig:%d.%m.%Y}"
 
 
-def vorschlag(eingabe: dict, datum: pd.Timestamp, fred: dict, info_fn) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
+def vorschlag(eingabe: dict, datum: pd.Timestamp, fred: dict, info_fn, stk: int = 100) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
     """Aus der gespeicherten Vorauswahl die Buchungsvorschläge (Aktien, Treasuries) mit Kursen und Mengen."""
     import portfolio as P
 
@@ -118,11 +118,14 @@ def vorschlag(eingabe: dict, datum: pd.Timestamp, fred: dict, info_fn) -> tuple[
             quelle = "Zinskurve FRED" if kurs is not None else "fehlt"
         # Update 25: Betrag der Analyse = Clean + Marchzins → Nominal so, dass beides zusammen im Betrag aufgeht
         mz1 = P.marchzins(1.0, kupon, faellig, datum)
-        nominal = math.floor(betrag / (kurs / 100 + mz1) / 100) * 100 if kurs else None
+        # Update 29: ganze Bonds à Stückelung (stk USD Nominal), abgerundet; Rest bleibt Cash
+        anzahl = math.floor(betrag / (kurs / 100 + mz1) / stk + 1e-9) if kurs else None
+        nominal = anzahl * stk if anzahl is not None else None
         mz = P.marchzins(nominal, kupon, faellig, datum) if nominal else 0.0
         zt.append({"Bezeichnung": _txt(r.get("Bezeichnung")) or treasury_name(kupon, faellig), "ISIN": _txt(r.get("ISIN")).upper(),
                    "Kupon %": kupon,
-                   "Fälligkeit": faellig.date(), "Nominal USD": ui.de(nominal, 0) if nominal else "", "Kurs %": kurs,
+                   "Fälligkeit": faellig.date(), "Anzahl Bonds": ui.de(anzahl, 0) if anzahl is not None else "",
+                   "Nominal USD": ui.de(nominal, 0) if nominal else "", "Kurs %": kurs,
                    "Marchzins USD": ui.de(mz, 0), "Kurs-Quelle": quelle, "Betrag inkl. Marchzins (Vorauswahl)": ui.de(betrag, 0),
                    "Begründung": ""})
     return pd.DataFrame(za), pd.DataFrame(zt), hinweise
@@ -251,18 +254,22 @@ def bereich(ctx, fred: dict, gespeichert: pd.DataFrame):
     namen = {r["id"]: f"{r['name']} ({r['person']}, {str(r['zeit'])[:10]})" for _, r in gespeichert.iterrows()}
     if ss.get("ue_aid") not in namen and ss.get("an_aktiv") in namen:
         ss["ue_aid"] = ss["an_aktiv"]          # Standard: das gerade aktive Analyseportfolio
-    c1, c2, c3 = st.columns([2.4, 1, 1])
+    import analyse as A
+
+    c1, c2, c4, c3 = st.columns([2.4, 1, 1.1, 1])
     aid = c1.selectbox("Analyseportfolio (gespeicherter Stand)", list(gespeichert["id"]), format_func=namen.get, key="ue_aid",
                        help="Übernommen wird die zuletzt gespeicherte Version – ungespeicherte Änderungen zuerst speichern.")
     datum = pd.Timestamp(c2.date_input("Handelsdatum", value=max(KAUFTAG, pd.Timestamp.today().normalize()).date(),
                                        format="DD.MM.YYYY", key="ue_datum"))
+    A.stueckelung_wahl("ue_stk_wahl", c4)
+    stk = A.stueckelung()
     if c3.button("Vorschau berechnen", type="primary", icon=":material/preview:", width="stretch", key="ue_los"):
         z = gespeichert.set_index("id").loc[aid]
         e = json.loads(z["eingabe"])
-        a, t, h = vorschlag(e, datum, fred, P.ticker_info)
-        ss["ue_vor"] = dict(aid=aid, name=z["name"], datum=datum, aktien=a, treas=t, hinweise=h, ver=ss.get("ue_vor", {}).get("ver", 0) + 1)
+        a, t, h = vorschlag(e, datum, fred, P.ticker_info, stk)
+        ss["ue_vor"] = dict(aid=aid, name=z["name"], datum=datum, stk=stk, aktien=a, treas=t, hinweise=h, ver=ss.get("ue_vor", {}).get("ver", 0) + 1)
     vor = ss.get("ue_vor")
-    if vor and (vor["aid"] != aid or vor["datum"] != datum):
+    if vor and (vor["aid"] != aid or vor["datum"] != datum or vor.get("stk", 100) != stk):
         st.caption("Auswahl geändert – «Vorschau berechnen» erneut klicken.")
         vor = None
     if vor:
@@ -276,10 +283,12 @@ def bereich(ctx, fred: dict, gespeichert: pd.DataFrame):
                                                "Sektor": st.column_config.SelectboxColumn(options=C.SEKTOREN),
                                                "Begründung": st.column_config.TextColumn(width="large")}) if len(vor["aktien"]) else vor["aktien"]
         if len(vor["treas"]):
-            st.markdown(f"**Treasuries** · {len(vor['treas'])} Anleihen · Nominal, Kurs und Begründung änderbar")
+            st.markdown(f"**Treasuries** · {len(vor['treas'])} Anleihen · Nominal, Kurs und Begründung änderbar · Anzahl Bonds à "
+                        f"{ui.de(vor.get('stk', 100), 0)} USD Nominal (aus der Vorschau, abgerundet)")
             treas = st.data_editor(vor["treas"], hide_index=True, width="stretch", key=f"ue_t{v}",
-                                   disabled=["Kupon %", "Fälligkeit", "Marchzins USD", "Kurs-Quelle", "Betrag inkl. Marchzins (Vorauswahl)"],
-                                   column_config={"Nominal USD": st.column_config.TextColumn(help="z. B. 3'000'000"),
+                                   disabled=["Kupon %", "Fälligkeit", "Anzahl Bonds", "Marchzins USD", "Kurs-Quelle",
+                                             "Betrag inkl. Marchzins (Vorauswahl)"],
+                                   column_config={"Nominal USD": st.column_config.TextColumn(help="z. B. 3'000'000 – = Anzahl Bonds × Stückelung"),
                                                   "Kurs %": st.column_config.NumberColumn(min_value=0.0, format="%.4f"),
                                                   "Kupon %": st.column_config.NumberColumn(format="%.3f"),
                                                   "Begründung": st.column_config.TextColumn(width="large")})

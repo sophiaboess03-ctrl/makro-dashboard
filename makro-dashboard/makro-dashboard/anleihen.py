@@ -649,13 +649,19 @@ def bereich_analyse(ctx, fred: dict):
     # --- 1. Anleihen einzeln --------------------------------------------------
     with t1:
         if len(df):
+            _sk, _ = st.columns([1, 3])
+            A.stueckelung_wahl("ac_stk_wahl", _sk)
             pw = {sid: float(szen.loc[sid, "p"]) / 100 for sid in defs}
             out = pd.DataFrame({
                 "Anleihe": df["name"], "ISIN": df["isin"], "Band": df["band"],
                 "Kupon": df["kupon"].map(lambda x: f"{ui.de(x, 3)} %"),
                 "Fälligkeit": df["faellig"].map(lambda d: f"{d:%d.%m.%Y}" if pd.notna(d) else "–"),
                 "Restlaufzeit": df["T"].map(lambda x: f"{ui.de(x, 1)} J."),
-                "Betrag": df["betrag"].map(_usd), "Gewicht": df["gewicht"].map(lambda x: f"{ui.de(x, 1)} %"),
+                "Betrag": df["betrag"].map(_usd),
+                # Update 29: ganze Bonds à Stückelung (Auswahl über der Tabelle), abgerundet, inkl. Marchzins
+                "Anzahl Bonds": [ui.de(A.bonds_kauf(b_, k_, (m_ / n_) if n_ else 0.0)["anzahl"], 0) if pd.notna(f_) else "– (nur Band)"
+                                 for b_, k_, m_, n_, f_ in zip(df["betrag"], df["kurs"], df["marchzins"], df["nominal"], df["faellig"])],
+                "Gewicht": df["gewicht"].map(lambda x: f"{ui.de(x, 1)} %"),
                 "Kurs": df["kurs"].map(lambda x: f"{ui.de(x, 3)} %"),
                 "Rendite": df["y"].map(lambda x: f"{ui.de(x, 2)} %"),
                 "Spread zur Kurve": df["spread"].map(lambda x: f"{ui.de(x, 0, True)} bp"),
@@ -678,7 +684,8 @@ def bereich_analyse(ctx, fred: dict):
             st.caption(f"Marchzins = aufgelaufener Zins seit dem letzten Kupon, den ihr beim Kauf am {kauf:%d.%m.} zusätzlich zum "
                        "Clean-Kurs bezahlt (Dirty = Clean + Marchzins). Ab Update 25 ist er im «Betrag USD» enthalten: Betrag = "
                        "Nominal × Kurs + Marchzins, das Nominal wird daraus gerechnet – so bleibt der ganze Kauf im Treasury-Budget. "
-                       "Konvexität: Wertänderung ≈ −Duration × Δy + ½ × Konvexität × Δy².")
+                       "Konvexität: Wertänderung ≈ −Duration × Δy + ½ × Konvexität × Δy². Anzahl Bonds = ganze Bonds à "
+                       f"{ui.de(A.stueckelung(), 0)} USD Nominal, die ihr mit dem Betrag kauft (abgerundet, inkl. Marchzins).")
             st.caption("Rendite = Yield to Maturity (halbjährlich). Mit «Kurs %» aus der Liste rechnet die App die Rendite aus dem Kurs "
                        "und hält den Abstand (Spread) zur FRED-Kurve fest; ohne Kurs liegt die Anleihe auf der Kurve. Carry + Roll = "
                        "Ertrag in einem Monat bei unveränderter Kurve. Puffer = so viele bp darf die Rendite steigen, bevor die Anleihe "

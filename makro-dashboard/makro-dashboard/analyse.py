@@ -2710,6 +2710,40 @@ def _tr_aenderung(key: str):
     ss["an_tr_ver"] = ss.get("an_tr_ver", 0) + 1
 
 
+STUECKELUNGEN = (1000, 100)        # Update 29: Nominal je Bond (Stückelung) in USD
+STUECKELUNG_STD = 1000
+
+
+def stueckelung() -> int:
+    """Gewählte Stückelung je Bond (Sitzung, gilt in Analyse, «Anleihen & Cash», Excel und Übernahme)."""
+    v = st.session_state.get("tr_stueckelung", STUECKELUNG_STD)
+    return int(v) if v in STUECKELUNGEN else STUECKELUNG_STD
+
+
+def stueckelung_wahl(key: str, ort=None):
+    """Auswahl der Stückelung (eigener Widget-Schlüssel je Ort, gemeinsamer Wert in «tr_stueckelung»)."""
+    ort = ort or st
+
+    def _setzen():
+        st.session_state["tr_stueckelung"] = st.session_state[key]
+    ort.selectbox("Stückelung je Bond", STUECKELUNGEN, index=STUECKELUNGEN.index(stueckelung()), key=key,
+                  format_func=lambda v: f"{ui.de(v, 0)} USD Nominal", on_change=_setzen,
+                  help="Nominal eines Bonds für die Spalte «Anzahl Bonds». Üblich: 1'000 USD (Broker, Handelsplattformen); "
+                       "bei TreasuryDirect 100 USD. Die Übernahme ins Portfolio rundet das Nominal auf ganze Bonds ab.")
+
+
+def bonds_kauf(betrag: float, kurs: float | None, mz1: float, stk: int | None = None) -> dict:
+    """Update 29: ganze Bonds für einen Betrag (inkl. Marchzins): Anzahl = abgerundet Betrag / (Kurs/100 + Marchzins je 1 USD)
+    / Stückelung; Kaufbetrag = Anzahl × Stückelung × (Kurs/100 + Marchzins je 1 USD); Rest bleibt Cash."""
+    stk = stk or stueckelung()
+    if not betrag or not kurs:
+        return dict(anzahl=None, nominal=None, kosten=None, rest=None, stk=stk)
+    preis1 = kurs / 100 + (mz1 or 0.0)
+    anzahl = int(math.floor(betrag / preis1 / stk + 1e-9))
+    kosten = anzahl * stk * preis1
+    return dict(anzahl=anzahl, nominal=anzahl * stk, kosten=kosten, rest=betrag - kosten, stk=stk)
+
+
 def treas_marchzins(treas: pd.DataFrame, fred: dict | None, kauf: pd.Timestamp | None = None) -> pd.DataFrame:
     """Update 27: je Treasury-Zeile (gleicher Index) Kurs, Nominal, Clean und Marchzins am Kauftag.
     «Betrag USD» = alles, was der Kauf kostet (Clean + Marchzins) → Nominal = Betrag / (Kurs/100 + Marchzins je 1 USD).
@@ -2727,7 +2761,8 @@ def treas_marchzins(treas: pd.DataFrame, fred: dict | None, kauf: pd.Timestamp |
         kupon = _num(r.get("Kupon %"))
         faellig = pd.to_datetime(r.get("Fälligkeit"), errors="coerce")
         kurs = _num(r.get("Kurs %"))
-        z = dict(kurs=None, nominal=None, clean=betrag if betrag else None, marchzins=0.0 if betrag else None, kurs_quelle="")
+        z = dict(kurs=None, nominal=None, clean=betrag if betrag else None, marchzins=0.0 if betrag else None, kurs_quelle="",
+                 anzahl=None, kosten=None)
         if betrag > 0 and kupon is not None and pd.notna(faellig) and faellig > kauf:
             T = (faellig - kauf).days / 365.25
             quelle = "Liste"
@@ -2737,9 +2772,12 @@ def treas_marchzins(treas: pd.DataFrame, fred: dict | None, kauf: pd.Timestamp |
                 quelle = "Zinskurve" if y is not None else "≈ 100 %"
             mz1 = P.marchzins(1.0, kupon, faellig, kauf)
             nominal = betrag / (kurs / 100 + mz1)
-            z = dict(kurs=kurs, nominal=nominal, clean=nominal * kurs / 100, marchzins=nominal * mz1, kurs_quelle=quelle)
+            bk = bonds_kauf(betrag, kurs, mz1)
+            z = dict(kurs=kurs, nominal=nominal, clean=nominal * kurs / 100, marchzins=nominal * mz1, kurs_quelle=quelle,
+                     anzahl=bk["anzahl"], kosten=bk["kosten"])
         zeilen.append(dict(z, _i=i))
-    return pd.DataFrame(zeilen).set_index("_i") if zeilen else pd.DataFrame(columns=["kurs", "nominal", "clean", "marchzins"])
+    return (pd.DataFrame(zeilen).set_index("_i") if zeilen
+            else pd.DataFrame(columns=["kurs", "nominal", "clean", "marchzins", "anzahl", "kosten"]))
 
 
 def _leer_treas():
@@ -3757,6 +3795,8 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
         for m_ in ss.pop("an_budget_meld", []):
             st.info(m_, icon=":material/content_cut:")
 
+        _sk1, _ = st.columns([1, 3])
+        stueckelung_wahl("an_stk_wahl", _sk1)
         with st.form("an_eingabe_form", border=False, enter_to_submit=False):
             a1, a2, a3, a4 = st.columns([1.3, 1, 1, 1])
             a1.text_input("Kapital (USD)", value=_txt(ss.get("an_kap_txt")), key=f"an_f_kap{sfx}",
@@ -3835,13 +3875,29 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                                      for i in _t_ed.index],
                        "Marchzins USD": [_fz(_mz.at[i, "marchzins"]) if i in _mz.index and pd.notna(_mz.at[i, "nominal"]) else
                                          ("– (nur Band)" if _num(_t_ed.at[i, "Betrag USD"]) else "") for i in _t_ed.index]},
+                    **{"Kaufbetrag USD": [_fz(_mz.at[i, "kosten"]) if i in _mz.index and pd.notna(_mz.at[i, "kosten"]) else ""
+                                          for i in _t_ed.index]},
                     Löschen=False)
+                # Update 29: Anzahl Bonds direkt neben dem Betrag (ganze Bonds à Stückelung, abgerundet)
+                _t_ed.insert(_t_ed.columns.get_loc("Betrag USD") + 1, "Anzahl Bonds", pd.Series(
+                    [_fz(_mz.at[i, "anzahl"]) if i in _mz.index and pd.notna(_mz.at[i, "anzahl"]) else
+                     ("– (Kupon/Fälligkeit fehlt)" if _num(_t_ed.at[i, "Betrag USD"]) else "") for i in _t_ed.index],
+                    index=_t_ed.index, dtype="string"))
+                _t_ed.insert(_t_ed.columns.get_loc("Anzahl Bonds") + 1, "Kaufbetrag USD", _t_ed.pop("Kaufbetrag USD"))
+                _stk = stueckelung()
                 st.data_editor(_t_ed, num_rows="dynamic", hide_index=True, width="stretch",
-                               key=f"an_ed_t{sfx}", disabled=["Nominal USD", "Clean USD", "Marchzins USD"],
+                               key=f"an_ed_t{sfx}",
+                               disabled=["Anzahl Bonds", "Kaufbetrag USD", "Nominal USD", "Clean USD", "Marchzins USD"],
                                column_config={
+                                   "Anzahl Bonds": st.column_config.TextColumn(
+                                       help=f"So viele Bonds à {ui.de(_stk, 0)} USD Nominal kauft ihr mit dem Betrag (abgerundet, inkl. "
+                                            "Marchzins). Stückelung oben über der Eingabe wählbar."),
+                                   "Kaufbetrag USD": st.column_config.TextColumn(
+                                       help="Was die ganzen Bonds kosten: Anzahl × Stückelung × (Kurs + Marchzins). Der Rest zum "
+                                            "Betrag bleibt Cash."),
                                    "Nominal USD": st.column_config.TextColumn(
-                                       help="Gerechnet: Betrag / (Kurs + Marchzins je 100 Nominal) – wird bei der Übernahme auf "
-                                            "100 USD abgerundet"),
+                                       help="Gerechnet: Betrag / (Kurs + Marchzins je 100 Nominal) – die Übernahme kauft davon "
+                                            "ganze Bonds (Anzahl × Stückelung)"),
                                    "Clean USD": st.column_config.TextColumn(help="Nominal × Kurs (ohne Marchzins)"),
                                    "Marchzins USD": st.column_config.TextColumn(
                                        help=f"Aufgelaufener Zins am Kauftag {max(pd.Timestamp(C.SIMULATION_START), pd.Timestamp.today()):%d.%m.%Y}"
@@ -3861,9 +3917,14 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                                                                             "in die ISIN umgerechnet.")})
                 _mz_tot = float(_mz["marchzins"].fillna(0).sum()) if len(_mz) else 0.0
                 st.caption("**Betrag USD = alles, was der Kauf kostet (Clean + Marchzins)** – der Marchzins liegt damit im "
-                           f"Treasury-Budget (zusammen {ui.de(_mz_tot, 0)} USD). Nominal, Clean und Marchzins rechnet die App nach "
-                           "«Änderungen übernehmen». Treasuries höchstens Kapital × Treasury-%. Zeile entfernen: Häkchen in der "
-                           "Spalte ✕.")
+                           f"Treasury-Budget (zusammen {ui.de(_mz_tot, 0)} USD). **Anzahl Bonds** = ganze Bonds à "
+                           f"{ui.de(_stk, 0)} USD Nominal, die ihr mit dem Betrag kauft (abgerundet); "
+                           + (f"zusammen {ui.de(float(_mz['anzahl'].fillna(0).sum()), 0)} Bonds für "
+                              f"{ui.de(float(_mz['kosten'].fillna(0).sum()), 0)} USD, Rest "
+                              f"{ui.de(float((_mz['clean'] + _mz['marchzins']).where(_mz['kosten'].notna()).sum() - _mz['kosten'].fillna(0).sum()), 0)}"
+                              " USD bleibt Cash. " if len(_mz) and _mz["kosten"].notna().any() else "")
+                           + "Anzahl, Nominal, Clean und Marchzins rechnet die App nach «Änderungen übernehmen». Treasuries höchstens "
+                           "Kapital × Treasury-%. Zeile entfernen: Häkchen in der Spalte ✕.")
             k1, k2, k3, k4 = st.columns([1.2, 1.3, 1.1, 2])
             k1.form_submit_button("Änderungen übernehmen", type="primary", icon=":material/check:", width="stretch",
                                   on_click=_form_anwenden, args=(sfx, "uebernehmen"),
@@ -4435,7 +4496,7 @@ def _excel_export(ctx, fred: dict) -> bytes:
     b = budget(ss)
     kap = b["kapital"] or 0.0
     ak = _aktien_df(ss.get("an_aktien"), 0)
-    ak = ak[[bool(_txt(t).strip()) for t in ak["Ticker"]]]
+    ak = ak.loc[pd.Series([bool(_txt(t).strip()) for t in ak["Ticker"]], index=ak.index, dtype=bool)]   # Update 29: auch ohne Aktien
     betr = [_num(x) or 0.0 for x in ak["Betrag USD"]]
     summe_a = sum(betr)
     try:
@@ -4474,6 +4535,13 @@ def _excel_export(ctx, fred: dict) -> bytes:
             "Rendite %": tr_df["y"], "Spread bp": tr_df["spread"], "Mod. Duration": tr_df["D"], "Konvexität": tr_df["konv"],
             "DV01 USD": tr_df["dv01"], "Kupons bis 28.02. USD": tr_df["kupons_sim"], "Kupontermine": tr_df["kupon_daten"],
             "Marchzins USD": tr_df["marchzins"]})
+        # Update 29: ganze Bonds je Anleihe (nicht für Zeilen nur mit Laufzeitband)
+        _bk = [bonds_kauf(b_, k_, (m_ / n_) if n_ else 0.0) if pd.notna(f_) else {}
+               for b_, k_, m_, n_, f_ in zip(tr_df["betrag"], tr_df["kurs"], tr_df["marchzins"], tr_df["nominal"], tr_df["faellig"])]
+        tr_out.insert(tr_out.columns.get_loc("Betrag USD (inkl. Marchzins)") + 1, "Anzahl Bonds", [x.get("anzahl") for x in _bk])
+        tr_out.insert(tr_out.columns.get_loc("Anzahl Bonds") + 1, "Stückelung USD", [x.get("stk") for x in _bk])
+        tr_out.insert(tr_out.columns.get_loc("Stückelung USD") + 1, "Kaufbetrag ganze Bonds USD",
+                      [round(x["kosten"], 2) if x.get("kosten") is not None else None for x in _bk])
     else:
         t0 = _treas_df(ss.get("an_treas", _leer_treas()))
         tr_out = t0[[bool(_txt(x).strip()) or bool(_num(y)) for x, y in zip(t0["Laufzeit"], t0["Betrag USD"])]]
