@@ -1135,6 +1135,9 @@ def _editor_ansicht(df: pd.DataFrame) -> pd.DataFrame:
     ist = [_fz(_num(b_) / basis * 100, 3) if _num(b_) is not None and basis > 0 and _txt(t).strip() else ""
            for t, b_ in zip(d["Ticker"], d["Betrag USD"])]
     d.insert(d.columns.get_loc("Gewicht %") + 1, "Ist %", pd.Series(ist, index=d.index, dtype="string"))
+    im_sek = anteil_im_sektor(d)                      # Update 28: Anteil am eigenen Sektor (Sektor = 100 %)
+    d.insert(d.columns.get_loc("Ist %") + 1, "% im Sektor",
+             pd.Series([_fz(v, 2) if pd.notna(v) else "" for v in im_sek], index=d.index, dtype="string"))
     return d.assign(Löschen=False)
 
 
@@ -1506,6 +1509,75 @@ def sektor_ist(df: pd.DataFrame) -> tuple[dict, float]:
     summe = sum(w.values())
     reihe = [s for s in C.SEKTOREN + [UNBEKANNT] if s in w]
     return ({s: w[s] / summe * 100 for s in reihe} if summe else {}), summe
+
+
+def anteil_im_sektor(df: pd.DataFrame) -> pd.Series:
+    """Update 28: Anteil jedes Titels an seinem Sektor in % (Summe je Sektor = 100 %), aus dem Betrag USD.
+    Titel ohne bekannten Sektor bilden zusammen «Unbekannt». Index wie df; leere Zeilen / Betrag 0 → NaN."""
+    sek = [_sektor_von(s) for s in df["Sektor"]]
+    betr = [(_num(b_) or 0.0) if _txt(t).strip() else 0.0 for t, b_ in zip(df["Ticker"], df["Betrag USD"])]
+    summe: dict[str, float] = {}
+    for s, v in zip(sek, betr):
+        if v > 0:
+            summe[s] = summe.get(s, 0.0) + v
+    return pd.Series([v / summe[s] * 100 if v > 0 and summe.get(s) else np.nan for s, v in zip(sek, betr)],
+                     index=df.index, dtype=float)
+
+
+N_JE_SEKTOR, N_LISTE = 3, 10      # Update 28: Länge der Listen «grösste je Sektor» bzw. «grösste / kleinste / schwächste»
+
+
+def titel_listen(df: pd.DataFrame, kapital: float, einzel: dict | None = None, zeitraum: str = "") -> dict[str, pd.DataFrame]:
+    """Update 28: Listen zum Begründen (Excel- und PDF-Download): grösste Titel je Sektor, grösste gesamt, kleinste Positionen
+    und – wenn Kennzahlen gerechnet sind (einzel = {Ticker: {rendite, vola, mdd}}) – schwächste Rendite im Backtest.
+    Jede Liste hat eine leere Spalte «Begründung». Rückgabe {Blattname: Tabelle}; leere Listen fehlen."""
+    im_sek = anteil_im_sektor(df)
+    z = []
+    for j, t, n, s, b_ in zip(df.index, df["Ticker"], df["Name"], df["Sektor"], df["Betrag USD"]):
+        v = _num(b_) or 0.0
+        if _txt(t).strip() and v > 0:
+            z.append({"Ticker": _txt(t).strip(), "Name": _txt(n), "Sektor": _sektor_von(s), "Betrag USD": round(v, 0),
+                      "_v": v, "% im Sektor": float(im_sek.get(j)) if pd.notna(im_sek.get(j)) else None})
+    if not z:
+        return {}
+    d = pd.DataFrame(z)
+    summe = float(d["_v"].sum())
+    d["% Aktienteil"] = d["_v"] / summe * 100 if summe else None
+    d["% Gesamt"] = d["_v"] / kapital * 100 if kapital else None
+    reihe = {s: i for i, s in enumerate(C.SEKTOREN + [UNBEKANNT])}
+    out: dict[str, pd.DataFrame] = {}
+
+    def _fertig(x: pd.DataFrame, spalten: list[str]) -> pd.DataFrame:
+        x = x.reset_index(drop=True)
+        x.insert(0, "Rang", range(1, len(x) + 1))
+        for c in ("% im Sektor", "% Aktienteil", "% Gesamt"):
+            if c in x:
+                x[c] = x[c].round(2)
+        return x[["Rang"] + spalten].assign(Begründung="")
+
+    js = (d.assign(_o=d["Sektor"].map(lambda s: reihe.get(s, 99)))
+           .sort_values(["_o", "_v"], ascending=[True, False]).groupby("Sektor", sort=False).head(N_JE_SEKTOR))
+    js = js.assign(Rang=js.groupby("Sektor", sort=False).cumcount() + 1)
+    js = js[["Sektor", "Rang", "Ticker", "Name", "Betrag USD", "% im Sektor", "% Aktienteil", "% Gesamt"]].reset_index(drop=True)
+    for c in ("% im Sektor", "% Aktienteil", "% Gesamt"):
+        js[c] = js[c].round(2)
+    out[f"Grösste je Sektor (Top {N_JE_SEKTOR})"] = js.assign(Begründung="")
+    sp = ["Ticker", "Name", "Sektor", "Betrag USD", "% Gesamt", "% Aktienteil", "% im Sektor"]
+    out[f"Grösste gesamt (Top {N_LISTE})"] = _fertig(d.sort_values("_v", ascending=False).head(N_LISTE), sp)
+    out[f"Kleinste Positionen ({N_LISTE})"] = _fertig(d.sort_values("_v", ascending=True).head(N_LISTE), sp)
+    if einzel:
+        r = d.assign(**{"Rendite p.a. %": d["Ticker"].map(lambda t: (einzel.get(t) or {}).get("rendite")),
+                        "Vola p.a. %": d["Ticker"].map(lambda t: (einzel.get(t) or {}).get("vola")),
+                        "Max. DD %": d["Ticker"].map(lambda t: (einzel.get(t) or {}).get("mdd"))})
+        r = r[r["Rendite p.a. %"].notna()]
+        if len(r):
+            for c in ("Rendite p.a. %", "Vola p.a. %", "Max. DD %"):
+                r[c] = pd.to_numeric(r[c], errors="coerce").round(2)
+            name = f"Schwächste Rendite ({N_LISTE})"
+            out[name] = _fertig(r.sort_values("Rendite p.a. %", ascending=True).head(N_LISTE),
+                                ["Ticker", "Name", "Sektor", "Rendite p.a. %", "Vola p.a. %", "Max. DD %", "% Gesamt", "% im Sektor"])
+            out[name].attrs["zeitraum"] = zeitraum
+    return out
 
 
 def sektor_anteile(ist: dict, neu: dict, ausgleich: bool = True) -> dict:
@@ -2450,10 +2522,12 @@ def _sektor_ansicht_extra(ctx, df: pd.DataFrame, ist: dict, summe: float, index:
     ])
     st.markdown("**Titel je Sektor** · so sieht der Aktienteil aus (ändert sich mit «Sektorgewichte anwenden»)")
     zeilen = []
-    for t, s, k, m, b_ in zip(df["Ticker"], df["Sektor"], df["Kurs USD"], df["Menge"], df["Betrag USD"]):
+    im_sek = anteil_im_sektor(df)
+    for j, t, s, k, m, b_ in zip(df.index, df["Ticker"], df["Sektor"], df["Kurs USD"], df["Menge"], df["Betrag USD"]):
         v = _num(b_) or 0.0
         if _txt(t).strip() and v > 0:
             zeilen.append({"Sektor": _sektor_von(s), "Ticker": _txt(t).strip(), "Stück": _num(m), "Kurs USD": _num(k), "Betrag USD": v,
+                           "% im Sektor": float(im_sek.get(j)) if pd.notna(im_sek.get(j)) else None,
                            "% Aktienteil": v / summe * 100 if summe else None,
                            "% Gesamt": v / b["kapital"] * 100 if b["kapital"] else None})
     if zeilen:
@@ -2463,6 +2537,9 @@ def _sektor_ansicht_extra(ctx, df: pd.DataFrame, ist: dict, summe: float, index:
         st.dataframe(t_df.drop(columns="_o"), hide_index=True, width="stretch", height=420, column_config={
             "Stück": st.column_config.NumberColumn(format="%,.0f"), "Kurs USD": st.column_config.NumberColumn(format="%.2f"),
             "Betrag USD": st.column_config.NumberColumn(format="%,.0f"),
+            "% im Sektor": st.column_config.ProgressColumn(
+                format="%.2f %%", min_value=0, max_value=100,
+                help="Anteil am eigenen Sektor – alle Titel eines Sektors zusammen = 100 %"),
             "% Aktienteil": st.column_config.NumberColumn(format="%.3f %%"), "% Gesamt": st.column_config.NumberColumn(format="%.3f %%")})
     st.caption("Titel hinzufügen oder entfernen in «Portfolio bearbeiten & analysieren». Änderungen bleiben beim Wechsel der Ansicht "
                "erhalten; gespeichert wird mit «Speichern» oben (neue Version des Analyseportfolios). Für eine Variante zuerst "
@@ -3697,7 +3774,7 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                                                 "neu hinzugefügte Titel landen am richtigen Ort." if art != "keine"
                                            else "Ab jetzt nicht mehr automatisch sortieren (neue Titel unten anfügen)")
                 st.data_editor(_editor_ansicht(ss["an_aktien"]), num_rows="dynamic", hide_index=True, width="stretch",
-                               key=f"an_ed_a{sfx}", disabled=["Name", "Sektor", "Kurs USD", "Ist %", "Fix"],
+                               key=f"an_ed_a{sfx}", disabled=["Name", "Sektor", "Kurs USD", "Ist %", "% im Sektor", "Fix"],
                                column_config={
                                    "Löschen": st.column_config.CheckboxColumn("✕", help="Häkchen setzen = Zeile entfernen", width="small"),
                                    "Ticker": st.column_config.TextColumn(help="Ticker (z. B. MSFT, BRK-B) oder Firmenname (z. B. Microsoft)"),
@@ -3712,6 +3789,9 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                                    "Ist %": st.column_config.TextColumn(
                                        help="Tatsächliches Gewicht mit ganzen Stücken (gleicher Bezug wie «Gewicht %»). Weicht vom "
                                             "Ziel ab, weil nur ganze Aktien gekauft werden – bei teuren Titeln (z. B. BKNG) sichtbar."),
+                                   "% im Sektor": st.column_config.TextColumn(
+                                       help="Anteil des Titels an seinem Sektor (alle Titel eines Sektors zusammen = 100 %), aus "
+                                            "dem Betrag. Am besten mit «Sortieren: Sektor, dann A–Z» lesen."),
                                    "Fix": st.column_config.TextColumn(width="small",
                                                                       help="Was vorgegeben ist: % (Gewicht bleibt, Stück passen sich an), "
                                                                            "Stück oder USD (Betrag bleibt)")})
@@ -3993,7 +4073,10 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             R.tabelle(prog_df[1])
 
     ss["an_kz"] = dict(hash=_hash(_kern(aktien, treas, e["kapital"], e.get("pct") or {}, e.get("bezug", GESAMT))),
-                       kz=_kz_zusammenfassen(kv, ka, ak_w, tr_w, cash, total, fuellen))
+                       kz=_kz_zusammenfassen(kv, ka, ak_w, tr_w, cash, total, fuellen),
+                       # Update 28: Rendite/Vola/DD je Titel für «Schwächste Rendite» im Excel-Download (nur Sitzung)
+                       einzel={t: {k: v.get(k) for k in ("rendite", "vola", "mdd")} for t, v in (erg.get("einzel") or {}).items()},
+                       zeitraum=zr_txt)
     t1, t_bm, t_ips, t2, t3, t4, t5 = st.tabs(["Vergleich", "Benchmark & Active Share", "IPS-Abgleich", "Einzeltitel",
                                                "Korrelation", "Regeln & Struktur", "Gewichte optimieren"])
     with t1:
@@ -4094,6 +4177,14 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                 return (PROXY_NAME.get(t, t) + " inkl. offenes Budget") if t in in_pos else fuell_name.get(t, t)
             return PROXY_NAME.get(t, t)
 
+        # Update 28: Anteil am eigenen Sektor (Sektor = 100 %), aus den Werten der eingegebenen Aktien
+        _wa = pos[pos["klasse"] == "Aktie"].groupby("ticker")["wert"].sum() if len(pos) else pd.Series(dtype=float)
+        _sek_t = {t: _sektor_von(info.get(t, {}).get("sektor", "")) for t in _wa.index}
+        _sek_sum: dict[str, float] = {}
+        for t, v in _wa.items():
+            if v > 0:
+                _sek_sum[_sek_t[t]] = _sek_sum.get(_sek_t[t], 0.0) + float(v)
+        im_sektor = {t: float(v) / _sek_sum[_sek_t[t]] * 100 for t, v in _wa.items() if v > 0 and _sek_sum.get(_sek_t[t])}
         zeilen = []
         for _, z in pos.iterrows():
             t = z["ticker"]
@@ -4109,6 +4200,7 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                 "Kurs": ui.de(z["kurs"], 2) if ist_ak else "–",
                 "Wert USD": ui.de(erg["gew"].get(t, 0) * total, 0), "Gewicht": _pct(erg["gew"].get(t, 0) * 100, 3),
                 "Gewicht im Aktienteil": _pct(erg["gew_a"][t] * 100, 3) if t in erg["gew_a"] else "–",
+                "Gewicht im Sektor": _pct(im_sektor[t], 2) if ist_ak and t in im_sektor else "–",
                 "Risikobeitrag": _pct(erg["beitrag"].get(t)),
                 "Risikobeitrag im Aktienteil": _pct(erg["beitrag_a"].get(t)) if t in erg["gew_a"] else "–",
                 "Rendite p.a." + BT: _pct(ke.get("rendite"), 1, True), "Vola p.a.": _pct(ke.get("vola")),
@@ -4122,6 +4214,7 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             ke = erg["einzel"].get(t, {})
             zeilen.append({"Titel": fuell_name.get(t, t), "Name": "Platzhalter, noch nicht verteilt", "Sektor": "–", "Menge": "–",
                            "Kurs": "–", "Wert USD": ui.de(w, 0), "Gewicht": _pct(w / total * 100, 3), "Gewicht im Aktienteil": "–",
+                           "Gewicht im Sektor": "–",
                            "Risikobeitrag": _pct(erg["beitrag"].get(t)), "Risikobeitrag im Aktienteil": "–",
                            "Rendite p.a." + BT: _pct(ke.get("rendite"), 1, True), "Vola p.a.": _pct(ke.get("vola")),
                            "Sharpe" + BT: _zahl(ke.get("sharpe")), "Beta": _zahl(ke.get("beta")), "Max. DD": _pct(ke.get("mdd")),
@@ -4132,7 +4225,8 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
         R.h(f"Einzeltitel ({int((pos['klasse'] == 'Aktie').sum())} Aktien, Treasuries als ETF-Näherung)")
         ez = pd.DataFrame(zeilen).drop(columns=["Risikobeitrag im Aktienteil"], errors="ignore")
         R.tabelle(ez, max_zeilen=400, breiten=([20, 40, 20] + [13] * (len(ez.columns) - 3)) if len(ez.columns) > 3 else None)
-        R.text("Gewicht/Risikobeitrag = Anteil am ganzen Portfolio; «im Aktienteil» = nur unter euren Titeln. Liegt der Risikobeitrag "
+        R.text("Gewicht/Risikobeitrag = Anteil am ganzen Portfolio; «im Aktienteil» = nur unter euren Titeln; «Gewicht im Sektor» = "
+               "Anteil am eigenen Sektor (alle Titel eines Sektors = 100 %). Liegt der Risikobeitrag "
                "deutlich über dem Gewicht, treibt der Titel das Risiko überproportional. Korr. zum Rest = Korrelation mit dem übrigen "
                "Portfolio.", klein=True)
         if len(erg["beitrag"]):
@@ -4140,7 +4234,7 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
             R.balken([(_label(t), float(v), SP.rgb(ui.BLAU)) for t, v in top_.items()], einheit=" %",
                      titel="Grösste Risikobeiträge (Anteil am Portfoliorisiko)")
         st.caption("Vola p.a. = Schwankung des einzelnen Titels. Gewicht/Risikobeitrag = Anteil am ganzen Portfolio, «im Aktienteil» = "
-                   "nur unter euren Titeln. Liegt der Risikobeitrag deutlich über dem Gewicht, treibt der Titel das Risiko "
+                   "nur unter euren Titeln, «Gewicht im Sektor» = Anteil am eigenen Sektor (Sektor = 100 %). Liegt der Risikobeitrag deutlich über dem Gewicht, treibt der Titel das Risiko "
                    "überproportional. Korr. zum Rest = Korrelation mit dem übrigen Portfolio (tief = guter Diversifikationsbeitrag).")
         b = erg["beitrag"]
         if len(b):
@@ -4154,6 +4248,30 @@ def seite_analyse(ctx, fred: dict, lade_kurse):
                               hovermode="y unified")
             fig.update_xaxes(ticksuffix=" %")
             ui.zeige(fig)
+        # Update 28: Listen zum Begründen (auch im PDF und im Excel-Download)
+        listen = titel_listen(aktien, float(e["kapital"] or 0), erg.get("einzel"), zr_txt)
+        if listen:
+            R.neue_seite()
+            R.h("Grösste und schwächste Titel – zum Begründen")
+            R.text(f"Grösste je Sektor (Top {N_JE_SEKTOR}, «% im Sektor»: Sektor = 100 %), grösste und kleinste Positionen nach Betrag, "
+                   f"schwächste Rendite im Backtest ({zr_txt}). Die Spalte «Begründung» ist zum Ausfüllen.", klein=True)
+            with st.expander("Grösste und schwächste Titel – zum Begründen", expanded=False):
+                st.caption("Gleiche Listen wie im PDF und im Excel-Download («Positionen als Excel», je ein Blatt) – dort die "
+                           "Begründungen eintragen.")
+                for titel, tab_ in listen.items():
+                    st.markdown(f"**{titel}**")
+                    st.dataframe(tab_.drop(columns="Begründung"), hide_index=True, width="stretch", column_config={
+                        "Betrag USD": st.column_config.NumberColumn(format="%,.0f"),
+                        **{c: st.column_config.NumberColumn(format="%.2f %%") for c in tab_.columns if "%" in c}})
+                    R.h2(titel)
+                    pdf_tab = tab_.copy()
+                    for c in pdf_tab.columns:
+                        if c == "Betrag USD":
+                            pdf_tab[c] = pdf_tab[c].map(lambda v: ui.de(v, 0))
+                        elif "%" in c:
+                            pdf_tab[c] = pdf_tab[c].map(lambda v: _pct(v, 2))
+                    br = [{"Rang": 6, "Sektor": 16, "Ticker": 9, "Name": 24, "Begründung": 60}.get(c, 11) for c in pdf_tab.columns]
+                    R.tabelle(pdf_tab, breiten=br, max_zeilen=60)
 
     with t3:
         spalten = list(dict.fromkeys([t for t in pos["ticker"] if t in erg["R"].columns] + [SPX]))
@@ -4310,6 +4428,7 @@ def _excel_export(ctx, fred: dict) -> bytes:
         "Gewicht-Vorgabe %": [_num(x) for x in ak["Gewicht %"]], "Fix": ak["Fix"].values,
         "% Gesamt": [v / kap * 100 if kap else None for v in betr],
         "% Aktienteil": [v / summe_a * 100 if summe_a else None for v in betr],
+        "% im Sektor": [None if pd.isna(x) else float(x) for x in anteil_im_sektor(ak)],
         "% Benchmark (S&P 500, gültig)": [float(bm.get(str(t).upper().replace(".", "-"), 0.0)) for t in ak["Ticker"]]})
     aktien["Aktiv vs. Benchmark Pp."] = aktien["% Aktienteil"].fillna(0) - aktien["% Benchmark (S&P 500, gültig)"]
     tr_df = pd.DataFrame()
@@ -4346,14 +4465,31 @@ def _excel_export(ctx, fred: dict) -> bytes:
                 ("Treasuries: Mod. Duration", kz["duration"]), ("Treasuries: Konvexität", kz["konv"]),
                 ("Treasuries: Ø Restlaufzeit J.", kz["restlaufzeit"]), ("Treasuries: Kupons bis 28.02. USD", kz["kupons"]),
                 ("Treasuries: Marchzins USD", kz["marchzins"]), ("Treasuries: DV01 USD", kz["dv01"])]
+    # Update 28: Listen zum Begründen; «Schwächste Rendite» nur, wenn die Kennzahlen zum aktuellen Stand gerechnet sind
+    kzs = ss.get("an_kz") or {}
+    passt = bool(kzs.get("einzel")) and kzs.get("hash") == _hash(_eingabe_aus_state(ss))
+    listen = titel_listen(ak, kap, kzs.get("einzel") if passt else None, kzs.get("zeitraum", "") if passt else "")
+    ueb.append(("Schwächste Rendite (Backtest)", f"Zeitraum {kzs.get('zeitraum', '')}" if passt else
+                "fehlt – zuerst «Kennzahlen berechnen» (zum aktuellen Stand), dann erneut herunterladen"))
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as xw:
         pd.DataFrame(ueb, columns=["Grösse", "Wert"]).to_excel(xw, sheet_name="Übersicht", index=False)
         aktien.to_excel(xw, sheet_name="Aktien", index=False)
         tr_out.to_excel(xw, sheet_name="Treasuries", index=False)
+        for blatt, tab_ in listen.items():
+            tab_.to_excel(xw, sheet_name=blatt[:31], index=False)
+        from openpyxl.styles import Alignment
+
         for ws in xw.book.worksheets:
             for col in ws.columns:
+                if col[0].value == "Begründung":           # breit und mit Zeilenumbruch, zum Ausfüllen
+                    ws.column_dimensions[col[0].column_letter].width = 70
+                    for c in col[1:]:
+                        c.alignment = Alignment(wrap_text=True, vertical="top")
+                    continue
                 ws.column_dimensions[col[0].column_letter].width = min(45, max(10, max(len(str(c.value or "")) for c in col) + 2))
+            if ws.title in [b[:31] for b in listen]:
+                ws.freeze_panes = "A2"
     return bio.getvalue()
 
 
