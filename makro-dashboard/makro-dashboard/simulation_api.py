@@ -26,6 +26,7 @@ ENDPUNKTE = {  # Pfad → Anzeigename (Reihenfolge = Abrufreihenfolge)
     "performance": "Performance", "ips": "IPS", "erwartungen": "Erwartungen", "benchmark": "Benchmark",
 }
 FEHLERTEXT = {
+    -1: "Zeitüberschreitung – die Dozenten-App hat zu lange nicht geantwortet.",
     0: "Keine Verbindung zur Dozenten-App.",
     401: "Schlüssel fehlt, ist ungültig, abgelaufen oder wurde widerrufen (401).",
     403: "Zugriff verweigert (403).",
@@ -57,14 +58,22 @@ def basis_url(url: str | None) -> str:
     return u.rstrip("/")
 
 
-def abrufen(basis: str, schluessel: str, pfad: str, timeout: int = 30, ohne_schluessel: bool = False):
-    """Ein GET-Abruf. Gibt das JSON zurück oder wirft ApiFehler (der Schlüssel erscheint nie in einer Meldung)."""
+LESE_TIMEOUT = 60        # Sekunden, die auf eine Antwort gewartet wird (die Dozenten-App rechnet z. T. länger)
+VERBINDUNG_TIMEOUT = 10
+
+
+def abrufen(basis: str, schluessel: str, pfad: str, timeout: float | None = None, ohne_schluessel: bool = False):
+    """Ein GET-Abruf. Gibt das JSON zurück oder wirft ApiFehler (der Schlüssel erscheint nie in einer Meldung).
+    Status -1 = Zeitüberschreitung (App erreichbar, aber zu langsam), 0 = keine Verbindung."""
     url = f"{basis_url(basis)}{PRAEFIX}/{pfad.lstrip('/')}"
     kopf = {"Accept": "application/json"}
     if not ohne_schluessel:
         kopf["Authorization"] = f"Bearer {schluessel}"
+    lese = timeout or LESE_TIMEOUT
     try:
-        r = requests.get(url, headers=kopf, timeout=timeout)
+        r = requests.get(url, headers=kopf, timeout=(VERBINDUNG_TIMEOUT, lese))
+    except requests.ReadTimeout:
+        raise ApiFehler(-1, f"Die Dozenten-App hat nicht innert {int(lese)} s geantwortet (Zeitüberschreitung).") from None
     except requests.RequestException as e:
         raise ApiFehler(0, f"{FEHLERTEXT[0]} ({type(e).__name__})") from None
     if r.status_code != 200:
@@ -85,23 +94,42 @@ def abrufen(basis: str, schluessel: str, pfad: str, timeout: int = 30, ohne_schl
         raise ApiFehler(r.status_code, "Die Antwort ist kein JSON – stimmt die Adresse der Dozenten-App?") from None
 
 
-def alle_abrufen(basis: str, schluessel: str, abruf=abrufen, pause: float = 0.0) -> dict:
-    """Ruft alle Endpunkte nacheinander ab. Bei 401 oder 429 wird abgebrochen (kein unnötiges Hämmern).
-    Gibt {pfad: {"daten": …, "fehler": str|None, "status": int|None}} zurück."""
-    out, stopp = {}, None
-    for p in ENDPUNKTE:
-        if stopp is not None:
-            out[p] = dict(daten=None, fehler=stopp.text, status=stopp.status)
-            continue
-        try:
-            out[p] = dict(daten=abruf(basis, schluessel, p), fehler=None, status=200)
-        except ApiFehler as e:
-            out[p] = dict(daten=None, fehler=e.text, status=e.status, retry_after=e.retry_after)
-            if e.status in (0, 401, 429):
-                stopp = e
-        if pause:
-            time.sleep(pause)
-    return out
+def alle_abrufen(basis: str, schluessel: str, abruf=abrufen, pause: float = 0.0, parallel: int = 3,
+                 wiederholen: bool = True) -> dict:
+    """Ruft alle Endpunkte ab: zuerst «team» (prüft Schlüssel und Verbindung), dann die übrigen parallel (höchstens 3
+    gleichzeitig). Bei 401/429 oder fehlender Verbindung wird abgebrochen. Eine Zeitüberschreitung betrifft nur den
+    jeweiligen Bereich und wird einmal wiederholt. Gibt {pfad: {"daten", "fehler", "status", "zeit"}} zurück."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def eins(p):
+        versuche = 2 if wiederholen else 1
+        for i in range(versuche):
+            try:
+                return dict(daten=abruf(basis, schluessel, p), fehler=None, status=200, zeit=time.time())
+            except ApiFehler as e:
+                if e.status == -1 and i + 1 < versuche:
+                    continue
+                return dict(daten=None, fehler=e.text, status=e.status, retry_after=e.retry_after, zeit=time.time())
+
+    out = {"team": eins("team")}
+    erster = out["team"]
+    if erster["status"] in (0, 401, 429):
+        for p in ENDPUNKTE:
+            if p != "team":
+                out[p] = dict(daten=None, fehler=erster["fehler"], status=erster["status"], retry_after=erster.get("retry_after"),
+                              zeit=time.time(), nicht_versucht=True)
+        return out
+    rest = [p for p in ENDPUNKTE if p != "team"]
+    if parallel > 1:
+        with ThreadPoolExecutor(max_workers=parallel) as ex:
+            for p, a in zip(rest, ex.map(eins, rest)):
+                out[p] = a
+    else:
+        for p in rest:
+            out[p] = eins(p)
+            if pause:
+                time.sleep(pause)
+    return {p: out[p] for p in ENDPUNKTE}
 
 
 # ---------------------------------------------------------------------------

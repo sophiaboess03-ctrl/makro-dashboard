@@ -56,30 +56,35 @@ FEHLER_SEK = 60                   # Ergebnisse mit Fehlern nur 1 Minute behalten
 
 
 def _laden(basis: str, key: str, erzwingen: bool = False) -> dict:
-    """Alle Antworten, zwischengespeichert: 5 Minuten, bei Fehlern 1 Minute, bei 429 bis «Retry-After».
-    So entstehen auch bei vielen Klicks und mehreren Personen höchstens 8 Abrufe pro Minute."""
+    """Alle Antworten, zwischengespeichert: 5 Minuten, bei Fehlern 1 Minute, bei Zeitüberschreitung 3 Minuten, bei 429 bis
+    «Retry-After». So entstehen auch bei vielen Klicks und mehreren Personen höchstens 8 Abrufe pro Minute.
+    Schlägt ein Bereich fehl, der früher geladen war, bleiben die früheren Zahlen stehen (mit Hinweis «Stand …»)."""
     k = (basis, S.hashlib_sig(key))
     with _SPERRE:
         alt = _SPEICHER.get(k)
-        if alt and not erzwingen:
-            zeit, erg = alt
-            fehler = any(a["fehler"] for a in erg["antworten"].values())
-            gueltig = erg.get("gueltig_sek", FEHLER_SEK if fehler else CACHE_SEK)
-            if time.time() - zeit < gueltig:
-                return erg
+        if alt and not erzwingen and time.time() - alt[0] < alt[1].get("gueltig_sek", CACHE_SEK):
+            return alt[1]
         if alt and erzwingen and time.time() - alt[0] < NEU_LADEN_SEK:
             return alt[1]
-        with st.spinner("Lade die Zahlen der Dozenten-App …"):
+        with st.spinner("Lade die Zahlen der Dozenten-App … (kann bis zu 2 Minuten dauern, wenn sie langsam antwortet)"):
             ant = S.alle_abrufen(basis, key)
+        if alt:                                         # fehlgeschlagene Bereiche: frühere Zahlen behalten
+            for p, a in ant.items():
+                vorher = alt[1]["antworten"].get(p) or {}
+                if a["fehler"] and vorher.get("daten") is not None:
+                    ant[p] = dict(vorher, fehler=None, veraltet=a["fehler"])
         erg = dict(antworten=ant, zeit=datetime.now().strftime("%d.%m.%Y %H:%M"), basis=basis)
+        status = [a.get("status") for a in ant.values() if a["fehler"]]
+        gueltig = CACHE_SEK if not status else 180 if -1 in status else FEHLER_SEK
         ra = [a.get("retry_after") for a in ant.values() if a.get("status") == 429]
         if ra:
             try:
-                erg["gueltig_sek"] = max(float(ra[0] or 60), FEHLER_SEK)
+                gueltig = max(float(ra[0] or 60), FEHLER_SEK)
             except (TypeError, ValueError):
-                erg["gueltig_sek"] = FEHLER_SEK
-        if alt and not any(a["daten"] is not None for a in ant.values()) and ra:
-            erg["vorher"] = alt[1]                  # bei 429 die letzten guten Zahlen weiter zeigen
+                gueltig = FEHLER_SEK
+        if any(a.get("veraltet") for a in ant.values()):
+            gueltig = min(gueltig, 180)
+        erg["gueltig_sek"] = gueltig
         _SPEICHER[k] = (time.time(), erg)
         return erg
 
@@ -90,12 +95,7 @@ def daten() -> dict | None:
     if not key:
         return None
     erzwingen = st.session_state.pop("sim_erzwingen", False)
-    erg = _laden(basis, key, erzwingen)
-    if erg.get("vorher") and not any(a["daten"] is not None for a in erg["antworten"].values()):
-        alt = dict(erg["vorher"])
-        alt["hinweis"] = "Zu viele Abrufe (429) – es werden die zuletzt geladenen Zahlen gezeigt."
-        return alt
-    return erg
+    return _laden(basis, key, erzwingen)
 
 
 def _neu_laden_knopf():
@@ -185,8 +185,11 @@ def seite(ctx):
         return
     ant = erg["antworten"]
     fehler = {p: a for p, a in ant.items() if a["fehler"]}
-    if erg.get("hinweis"):
-        st.info(erg["hinweis"], icon=":material/hourglass_top:")
+    veraltet = {p: a for p, a in ant.items() if a.get("veraltet")}
+    if veraltet:
+        st.info("Neu laden ging nicht für: " + " · ".join(
+            f"{S.ENDPUNKTE[p]} (gezeigt: Stand {datetime.fromtimestamp(a['zeit']).strftime('%H:%M') if a.get('zeit') else 'früher'})"
+            for p, a in veraltet.items()) + f". Grund: {next(iter(veraltet.values()))['veraltet']}", icon=":material/hourglass_top:")
     k1, k2 = st.columns([5, 1])
     with k1:
         ok = len(ant) - len(fehler)
@@ -201,8 +204,14 @@ def seite(ctx):
             if erste.get("status") == 401:
                 anleitung(fehlt=False)
             return
-        st.warning("Nicht alle Bereiche geladen: " + " · ".join(f"{S.ENDPUNKTE[p]}: {a['fehler']}" for p, a in fehler.items()),
-                   icon=":material/warning:")
+        gruppen = {}
+        for p, a in fehler.items():
+            gruppen.setdefault(a["fehler"], []).append(S.ENDPUNKTE[p])
+        txt = " · ".join(f"{', '.join(n)}: {f}" for f, n in gruppen.items())
+        if any(a.get("status") == -1 for a in fehler.values()):
+            txt += (" Die Dozenten-App ist erreichbar (andere Bereiche kamen an), braucht für diese Bereiche aber zu lange – "
+                    "meist ist sie kurz überlastet oder startet gerade. In ein paar Minuten «Neu laden».")
+        st.warning("Nicht alle Bereiche geladen. " + txt, icon=":material/warning:")
 
     g = lambda p: ant.get(p, {}).get("daten")  # noqa: E731
 
