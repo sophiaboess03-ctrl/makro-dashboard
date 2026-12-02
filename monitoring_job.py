@@ -10,6 +10,7 @@ Der allererste Lauf schickt statt der normalen Meldungen einmalig die «Ausgangs
 
 Umgebungsvariablen (GitHub → Settings → Secrets and variables → Actions):
   SCRIPT_URL, SCRIPT_TOKEN (Pflicht) · FRED_API_KEY, APP_URL (optional)
+  SIM_API_KEY (optional, Update 31): Schlüssel der Dozenten-App → Einhaltung prüft das Simulationsportfolio FHGR
   MAIL_EMPFAENGER: nur Notlösung, solange in der App noch keine Kontakte erfasst sind
 Test ohne Senden und ohne Speichern: DRY_RUN=1 python monitoring_job.py --tag  (schreibt monitoring_*.html)
 """
@@ -48,11 +49,46 @@ def lage_laden(store, api_key: str | None) -> dict:
     aktien = tuple(sorted(set(tx.loc[tx["klasse"] == "Aktie", "ticker"].str.upper()))) if len(tx) else ()
     earnings = M.quartalszahlen_yahoo(aktien) if aktien else {}
     analysten, _ = _daten("unternehmen.json")
-    lage = M.lage_bauen(tabellen, fred, kurse, hist, r, sp500=P.sp500_liste(), earnings=earnings, perf_fn=P.performance_daten,
-                        analysten=analysten or {})
+    sp500 = P.sp500_liste()
+    sim, sim_fehler = simulation_laden(sp500, tabellen)
+    lage = M.lage_bauen(tabellen, fred, kurse, hist, r, sp500=sp500, earnings=earnings, perf_fn=P.performance_daten,
+                        analysten=analysten or {}, sim=sim)
+    if sim_fehler:
+        lage["fehler"].append(sim_fehler)
     if fehlt:
         lage["fehler"].append("Keine Kurse für: " + ", ".join(fehlt))
     return lage
+
+
+def simulation_laden(sp500: dict, tabellen: dict) -> tuple[dict | None, str | None]:
+    """Simulationsportfolio FHGR über die Lese-Schnittstelle der Dozenten-App (Update 31).
+    Secret SIM_API_KEY (Pflicht), SIM_API_URL (optional). Ohne Schlüssel oder bei Fehlern → None (dann prüft das Monitoring
+    wie bisher unseren eigenen Tracker)."""
+    key = os.environ.get("SIM_API_KEY", "").strip()
+    if not key:
+        return None, None
+    import portfolio as P
+    import simulation_api as S
+
+    basis = os.environ.get("SIM_API_URL", "").strip() or S.BASIS_STANDARD
+    p = None
+    for versuch in range(2):
+        try:
+            p = S.abrufen(basis, key, "portfolio", timeout=150)
+            break
+        except S.ApiFehler as e:
+            if versuch == 1 or e.status not in (-1, 0, 503):
+                return None, f"Simulationsportfolio FHGR nicht geladen: {e.text} – geprüft wurde unser Tracker."
+    try:
+        pi = S.portfolio_info(p)
+        tx = P.transaktionen(tabellen.get("transaktionen"))
+        ersatz = {str(t).upper().replace(".", "-"): s for t, s in zip(tx["ticker"], tx["sektor"]) if s} if len(tx) else {}
+        b = S.bestand_df(pi, sp500, sektor_ersatz=ersatz)
+        if not pi.get("total"):
+            return None, "Simulationsportfolio FHGR: Gesamtvermögen nicht erkannt – geprüft wurde unser Tracker."
+        return dict(pi=pi, b=b, total=pi["total"], cash=pi["cash"], datum=pi.get("datum")), None
+    except Exception as e:  # noqa: BLE001
+        return None, f"Simulationsportfolio FHGR nicht ausgewertet ({type(e).__name__}) – geprüft wurde unser Tracker."
 
 
 def N_seit_default() -> str:

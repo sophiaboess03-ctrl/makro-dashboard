@@ -32,6 +32,7 @@ import export
 import ic
 import analyse
 import benchmark as benchmark_mod
+import benchmark_vergleich
 import anleihen
 import dateien
 import dozent
@@ -41,9 +42,11 @@ import taktik
 import risiko
 import sektoren
 import monitoring_seite
+import rebalancing
 import ki
 import sektor_news_seite
 import unternehmen_seite
+import simulation_seite
 from makro import szenarien as SZ
 from makro.fred import FredFehler, lade_serie
 from storage import GoogleTabelleStore, LocalStore, SpeicherFehler
@@ -234,8 +237,9 @@ def lade_fred(series: tuple[str, ...], api_key: str | None):
 TEAM_MODUS = bool(secret("app_password") or secret("script_url"))
 
 
-def speichern(tabelle: str, zeilen: list[dict], meldung: str = "Gespeichert."):
-    """Speichert, liest zur Kontrolle zurück und meldet erst dann Erfolg."""
+def speichern(tabelle: str, zeilen: list[dict], meldung: str = "Gespeichert.", weitere: list | None = None):
+    """Speichert, liest zur Kontrolle zurück und meldet erst dann Erfolg.
+    weitere: [(tabelle, zeilen), …] werden vorher mitgespeichert (z. B. neues Risiko + seine Felder in «definitionen»)."""
     if NUR_LESEN:
         st.error("Nur Lesezugriff – mit diesem Zugang können keine Änderungen gespeichert werden.")
         return
@@ -248,6 +252,9 @@ def speichern(tabelle: str, zeilen: list[dict], meldung: str = "Gespeichert."):
         return
     with st.spinner("Speichere und prüfe …"):
         try:
+            for t_, z_ in weitere or []:
+                if z_:
+                    store.anhaengen(t_, z_)
             store.anhaengen(tabelle, zeilen)
         except Exception as e:  # noqa: BLE001
             st.error(f"**Nicht gespeichert:** {e}")
@@ -418,6 +425,7 @@ views.TERMINE_DF, views.TERMINE_INFO = kalender.termine_df(secret("fred_api_key"
 
 
 def _seite_portfolio():
+    simulation_seite.kurzinfo()        # Update 30: offizielle Zahlen der Dozenten-App (nur mit API-Schlüssel)
     portfolio.seite_portfolio(ctx, fred, markt.lade_yahoo, markt_tab)
 
 
@@ -453,6 +461,10 @@ seiten = {
     "Überblick": [st.Page(_doks(_seite_gesamtbild, "gesamtbild"), title="Gesamtbild", icon=M("dashboard"), url_path="gesamtbild", default=True),
                   st.Page(_doks(lambda: ic.seite_ic(ctx, markt_tab, TEAM), "ic"), title="Investment Committee", icon=M("gavel"), url_path="ic"),
                   st.Page(_doks(_seite_portfolio, "portfolio"), title="Portfolio", icon=M("account_balance_wallet"), url_path="portfolio"),
+                  st.Page(_doks(lambda: simulation_seite.seite(ctx, fred, markt.lade_yahoo), "simulation"),
+                          title="Simulationsportfolio FHGR", icon=M("verified"), url_path="simulation"),
+                  st.Page(_doks(lambda: benchmark_vergleich.seite_benchmark(ctx, fred, markt.lade_yahoo), "benchmark"),
+                          title="Benchmark-Vergleich", icon=M("compare_arrows"), url_path="benchmark"),
                   st.Page(_doks(lambda: unternehmen_seite.seite_unternehmen(ctx, fred, markt.lade_yahoo), "unternehmen"),
                           title="Unternehmen", icon=M("domain"), url_path="unternehmen"),
                   st.Page(_doks(lambda: analyse.seite_analyse(ctx, fred, markt.lade_yahoo), "analyse"), title="Analyse",
@@ -467,9 +479,9 @@ seiten = {
     "Kapitel": [st.Page(partial(views.seite_kapitel, ctx, k["id"]), title=k["name"], icon=k["icon"], url_path=k["id"])
                 for k in C.KAPITEL],
     "Szenarien": [
-        st.Page(_doks(lambda: szenarien_seite.seite_szenarien(ctx), "szenarien"), title="Szenarien", icon=M("alt_route"), url_path="szenarien"),
+        st.Page(_doks(lambda: szenarien_seite.seite_szenarien(ctx, TEAM), "szenarien"), title="Szenarien", icon=M("alt_route"), url_path="szenarien"),
         st.Page(_doks(_seite_eingepreist, "eingepreist"), title="Was ist eingepreist?", icon=M("query_stats"), url_path="erwartungen"),
-        st.Page(_doks(lambda: szenarien_seite.seite_risiken(ctx), "risiken"), title="Risiken & Chancen", icon=M("warning"), url_path="risiken"),
+        st.Page(_doks(lambda: szenarien_seite.seite_risiken(ctx, TEAM), "risiken"), title="Risiken & Chancen", icon=M("warning"), url_path="risiken"),
     ],
     "Entscheiden & Abgabe": [
         st.Page(_doks(lambda: ips_mod.seite_ips(ctx, hist, ctx.gew, ctx.szdef, ctx.bond), "ips"), title="IPS", icon=M("policy"), url_path="ips"),
@@ -481,6 +493,8 @@ seiten = {
         st.Page(_doks(lambda: entscheide.seite_entscheide(ctx, TEAM), "entscheide"), title="Entscheide", icon=M("fact_check"), url_path="entscheide"),
         st.Page(_doks(lambda: monitoring_seite.seite_monitoring(ctx, TEAM, markt.lade_yahoo), "monitoring"), title="Monitoring",
                 icon=M("notifications_active"), url_path="monitoring"),
+        st.Page(lambda: rebalancing.seite_rebalancing(ctx, fred, markt.lade_yahoo, TEAM), title="Rebalancing", icon=M("balance"),
+                url_path="rebalancing"),
         st.Page(_doks(_seite_bericht, "bericht"), title="Berichte", icon=M("description"), url_path="bericht"),
     ],
     "Team": [
