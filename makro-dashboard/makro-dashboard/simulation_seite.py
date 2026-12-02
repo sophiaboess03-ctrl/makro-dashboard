@@ -10,6 +10,7 @@ Optional `url = "https://…"` (Standard: fhgr-portfoliosimulation.azurewebsites
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 from datetime import datetime
@@ -229,6 +230,10 @@ def seite(ctx, fred: dict | None = None, lade_kurse=None):
     try:                                   # Sektoren aus unseren Buchungen als Ersatz, falls die Dozenten-App keine liefert
         tx = PF.transaktionen(ctx.tabellen.get("transaktionen"))
         st.session_state["_sim_tx_sektoren"] = {str(t).upper().replace(".", "-"): s_ for t, s_ in zip(tx["ticker"], tx["sektor"]) if s_}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        _rueckgaengig_bereich(ctx, oben=True)          # Update 31.1: falsch gesetzte Kaufkurse sofort sichtbar und reparierbar
     except Exception:  # noqa: BLE001
         pass
     erg = daten()
@@ -610,6 +615,8 @@ def _tab_abgleich_start(ctx, pi, team, perf):
     if pi:
         st.divider()
         _startkurse(ctx, pi, team, perf)
+    st.divider()
+    _rueckgaengig_bereich(ctx)
 
 
 def _roh_tx(ctx) -> pd.DataFrame:
@@ -621,6 +628,102 @@ def _roh_tx(ctx) -> pd.DataFrame:
 
 def _leer(v):
     return "" if v is None or (isinstance(v, float) and pd.isna(v)) or str(v) in ("nan", "NaT", "None") else v
+
+
+MARKE_KURS = f" · Kurs an {NAME} angeglichen (vorher "
+MARKE_KURS_ALT = f"Kurs an {NAME} angeglichen (vorher "
+MARKE_BUCHUNG = f"Nachgebucht aus dem {NAME}"
+
+
+def rueckgaengig_liste(tabellen: dict) -> pd.DataFrame:
+    """Alle aktiven Änderungen, die «Startkurse übernehmen» bzw. «Buchen» geschrieben haben (Update 31), mit dem Zustand
+    davor. Spalten: id, aktion, ticker, klasse, menge, kurs_jetzt, kurs_vorher, betrag_jetzt, betrag_vorher, auffaellig."""
+    roh = tabellen.get("transaktionen")
+    spalten = ["id", "aktion", "ticker", "klasse", "menge", "kurs_jetzt", "kurs_vorher", "betrag_jetzt", "betrag_vorher", "auffaellig"]
+    if roh is None or roh.empty:
+        return pd.DataFrame(columns=spalten)
+    d = roh.sort_values("zeit").drop_duplicates("id", keep="last")
+    d = d[~d["storniert"].astype(str).str.strip().isin(["1", "1.0", "True"])]
+    zeilen = []
+    for _, r in d.iterrows():
+        notiz = str(r.get("notiz") or "")
+        menge, kurs = S.zahl(r["menge"]) or 0.0, S.zahl(r["kurs"]) or 0.0
+        f = 100 if str(r["klasse"]) == "Treasury" else 1
+        if MARKE_KURS_ALT in notiz:
+            m = re.search(re.escape(MARKE_KURS_ALT) + r"([^)]*)\)", notiz)          # erste Angleichung = ursprünglicher Kurs
+            vorher = S.zahl(m.group(1)) if m else None
+            if vorher is None:
+                continue
+            if abs(vorher - kurs) < 1e-9:
+                continue
+            zeilen.append(dict(id=r["id"], aktion="Kurs zurücksetzen", ticker=r["ticker"], klasse=r["klasse"], menge=menge,
+                               kurs_jetzt=kurs, kurs_vorher=vorher, betrag_jetzt=menge * kurs / f, betrag_vorher=menge * vorher / f,
+                               auffaellig=not (0.6 <= (kurs / vorher if vorher else 0) <= 1.6)))
+        elif notiz.startswith(MARKE_BUCHUNG):
+            zeilen.append(dict(id=r["id"], aktion="Buchung stornieren", ticker=r["ticker"], klasse=r["klasse"], menge=menge,
+                               kurs_jetzt=kurs, kurs_vorher=None, betrag_jetzt=menge * kurs / f, betrag_vorher=0.0,
+                               auffaellig=False))
+    return pd.DataFrame(zeilen, columns=spalten)
+
+
+def rueckgaengig_zeilen(tabellen: dict, ids: list, person: str) -> list[dict]:
+    roh = tabellen.get("transaktionen")
+    d = roh.sort_values("zeit").drop_duplicates("id", keep="last").set_index("id", drop=False)
+    liste = rueckgaengig_liste(tabellen).set_index("id", drop=False)
+    out = []
+    for i in ids:
+        if i not in d.index or i not in liste.index:
+            continue
+        z = {c: _leer(v) for c, v in d.loc[i].to_dict().items()}
+        a = liste.loc[i]
+        if a["aktion"] == "Kurs zurücksetzen":
+            notiz = str(z.get("notiz") or "")
+            k = notiz.find(MARKE_KURS)
+            notiz = notiz[:k] if k >= 0 else notiz[: notiz.find(MARKE_KURS_ALT)] if MARKE_KURS_ALT in notiz else notiz
+            z.update(zeit=jetzt(), person=person, kurs=a["kurs_vorher"], notiz=notiz.strip(), storniert="")
+        else:
+            z.update(zeit=jetzt(), person=person, storniert="1")
+        out.append(z)
+    return out
+
+
+def _rueckgaengig_bereich(ctx, oben: bool = False):
+    """Rückgängig für alle Änderungen aus «Startkurse übernehmen» / «Buchen». oben=True: nur bei auffälligen Änderungen,
+    als Warnung oben auf der Seite."""
+    liste = rueckgaengig_liste(ctx.tabellen)
+    if not len(liste):
+        if not oben:
+            st.caption("Keine Änderungen aus der Dozenten-App aktiv.")
+        return
+    auff = liste[liste["auffaellig"]]
+    if oben and not len(auff):
+        return
+    wirkung = float((liste["betrag_jetzt"] - liste["betrag_vorher"]).sum())
+    if oben:
+        st.error(f"**Die Übernahme aus der Dozenten-App hat {len(auff)} Kaufkurs(e) falsch gesetzt** (Kurs weicht um mehr als "
+                 f"60 % vom vorherigen ab). Dadurch stimmen Cash und Portfoliowert nicht. Mit dem Knopf werden alle "
+                 f"{len(liste)} Änderungen aus der Dozenten-App zurückgesetzt (Kurse auf den Wert davor, nachgebuchte Positionen "
+                 f"storniert) – nichts wird gelöscht.", icon=":material/error:")
+    else:
+        st.markdown("##### 3 · Änderungen aus der Dozenten-App rückgängig machen")
+        st.caption("Setzt angeglichene Kaufkurse auf den Wert davor zurück und storniert nachgebuchte Positionen "
+                   "(neue Version bzw. Storno, nichts wird gelöscht).")
+    anz = pd.DataFrame({"Aktion": liste["aktion"], "Titel": liste["ticker"], "Klasse": liste["klasse"],
+                        "Stück/Nominal": liste["menge"].map(lambda x: ui.de(x, 0)),
+                        "Kurs jetzt": liste["kurs_jetzt"].map(lambda x: ui.de(x, 4)),
+                        "Kurs davor": liste["kurs_vorher"].map(lambda x: "–" if x is None or pd.isna(x) else ui.de(x, 4)),
+                        "Betrag jetzt USD": liste["betrag_jetzt"].map(lambda x: ui.de(x, 0)),
+                        "Betrag davor USD": liste["betrag_vorher"].map(lambda x: ui.de(x, 0)),
+                        "Auffällig": liste["auffaellig"].map(lambda x: "ja" if x else "")})
+    with st.expander(f"Betroffene Transaktionen ({len(liste)}) · Wirkung auf das Cash beim Zurücksetzen: "
+                     f"{ui.de(wirkung, 0, True)} USD", expanded=not oben):
+        st.dataframe(anz.style.map(lambda v: f"color:{ROT};font-weight:600" if v == "ja" else "", subset=["Auffällig"]),
+                     hide_index=True, width="stretch", height=min(38 + 35 * len(anz), 480))
+    if st.button(f"Alle {len(liste)} Änderungen rückgängig machen", type="primary", icon=":material/undo:",
+                 disabled=ctx.nur_lesen, key="sim_undo_oben" if oben else "sim_undo"):
+        zeilen = rueckgaengig_zeilen(ctx.tabellen, liste["id"].tolist(), ctx.person)
+        if zeilen:
+            ctx.speichern("transaktionen", zeilen, f"{len(zeilen)} Änderung(en) aus der Dozenten-App rückgängig gemacht.")
 
 
 def _startkurse(ctx, pi: dict, team: dict, perf):
@@ -656,7 +759,7 @@ def _startkurse(ctx, pi: dict, team: dict, perf):
             neu = float(a["startkurs"]) if a is not None and pd.notna(a["startkurs"]) else None
             alt = S.zahl(t["kurs"])
             diff = (alt / neu - 1) * 100 if neu and alt else None
-            zeilen.append({"übernehmen": bool(neu is not None and diff is not None and abs(diff) >= 0.001), "_id": t["id"],
+            zeilen.append({"übernehmen": bool(neu is not None and diff is not None and 0.001 <= abs(diff) <= 10), "_id": t["id"],
                            "Klasse": t["klasse"], "Titel": t["ticker"], "Datum": f"{t['datum']:%d.%m.%Y}" if pd.notna(t["datum"]) else "",
                            "Stück/Nominal": ui.de(S.zahl(t["menge"]), 0), "Unser Kurs": alt, "Startkurs App": neu,
                            "Abweichung %": round(diff, 3) if diff is not None else None,
@@ -666,14 +769,16 @@ def _startkurse(ctx, pi: dict, team: dict, perf):
             st.caption("Keine passenden Käufe.")
         else:
             n_abw = int(df["übernehmen"].sum())
-            st.caption(f"{n_abw} von {len(df)} Käufen haben einen anderen Kurs als die Dozenten-App.")
+            st.caption(f"{n_abw} von {len(df)} Käufen haben einen anderen Kurs als die Dozenten-App. Vorgewählt sind nur "
+                       "Abweichungen bis 10 %; grössere bitte einzeln prüfen.")
             ed = st.data_editor(df.drop(columns=["_id"]), hide_index=True, width="stretch", key="sim_sk_ed",
                                 disabled=[c for c in df.columns if c not in ("übernehmen", "_id")],
                                 column_config={"Unser Kurs": st.column_config.NumberColumn(format="%.4f"),
                                                "Startkurs App": st.column_config.NumberColumn(format="%.4f"),
                                                "Abweichung %": st.column_config.NumberColumn(format="%.3f")},
                                 height=min(38 + 35 * len(df), 520))
-            wahl = [i for i in range(len(df)) if bool(ed.iloc[i]["übernehmen"]) and pd.notna(df.iloc[i]["Startkurs App"])]
+            wahl = [i for i in range(len(df)) if bool(ed.iloc[i]["übernehmen"]) and pd.notna(df.iloc[i]["Startkurs App"])
+                    and S.plausibel(df.iloc[i]["Startkurs App"], df.iloc[i]["Unser Kurs"])]
             if st.button(f"Startkurse übernehmen ({len(wahl)})", type="primary", disabled=ctx.nur_lesen or not wahl,
                          icon=":material/sync:", key="sim_sk_los"):
                 roh = _roh_tx(ctx)
@@ -684,6 +789,8 @@ def _startkurse(ctx, pi: dict, team: dict, perf):
                         continue
                     z = {c: _leer(v) for c, v in roh.loc[tid].to_dict().items()}
                     alt = z.get("kurs")
+                    if not S.plausibel(float(df.iloc[i]["Startkurs App"]), S.zahl(alt)):
+                        continue
                     z.update(zeit=jetzt(), person=ctx.person, kurs=round(float(df.iloc[i]["Startkurs App"]), 4), storniert="",
                              notiz=(f"{z.get('notiz') or ''} · Kurs an {NAME} angeglichen (vorher {alt})").strip(" ·"))
                     neu_z.append(z)
@@ -717,6 +824,13 @@ def _startkurse(ctx, pi: dict, team: dict, perf):
         kurs = float(a["startkurs"]) if a is not None and pd.notna(a["startkurs"]) else None
         if r["klasse"] == "Treasury" and S.treasury_kurs_prozent(r) is None:
             kurs = None
+        # Update 31.1: Stück × Kurs muss den Marktwert der Dozenten-App ergeben (sonst falsche Einheit → nicht buchen)
+        w, q_, k_ = r.get("wert"), r.get("stueck"), r.get("kurs")
+        if kurs is not None and w and q_ and k_ and not any(pd.isna(x) for x in (w, q_, k_)):
+            f_ = 100 if r["klasse"] == "Treasury" else 1
+            kp = S.treasury_kurs_prozent(r) if r["klasse"] == "Treasury" else k_
+            if not kp or not 0.8 <= (q_ * kp / f_) / w <= 1.25:
+                kurs = None
         zeilen.append({"buchen": kurs is not None, "_k": k, "Klasse": r["klasse"], "Titel": z["Titel"],
                        "Art": "Kauf" if diff > 0 else "Verkauf", "Stück/Nominal": abs(diff), "Kurs (Startkurs)": kurs,
                        "Sektor": r.get("sektor_app") or "", "Grund": z["Status"]})
@@ -1152,8 +1266,14 @@ def _tab_rohdaten(erg: dict):
 # ---------------------------------------------------------------------------
 # Kurzinfo für die Seite «Portfolio»
 # ---------------------------------------------------------------------------
-def kurzinfo():
-    """Eine Zeile mit den offiziellen Zahlen über der Seite «Portfolio» (nur wenn ein Schlüssel eingetragen ist)."""
+def kurzinfo(ctx=None):
+    """Eine Zeile mit den offiziellen Zahlen über der Seite «Portfolio» (nur wenn ein Schlüssel eingetragen ist).
+    Mit ctx (Update 31.1): zeigt falsch übernommene Kaufkurse samt Knopf zum Rückgängigmachen."""
+    if ctx is not None:
+        try:
+            _rueckgaengig_bereich(ctx, oben=True)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         erg = daten()
         if erg is None:

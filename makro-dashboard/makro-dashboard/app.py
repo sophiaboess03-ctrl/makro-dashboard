@@ -425,7 +425,7 @@ views.TERMINE_DF, views.TERMINE_INFO = kalender.termine_df(secret("fred_api_key"
 
 
 def _seite_portfolio():
-    simulation_seite.kurzinfo()        # Update 30: offizielle Zahlen der Dozenten-App (nur mit API-Schlüssel)
+    simulation_seite.kurzinfo(ctx)     # Update 30/31.1: offizielle Zahlen der Dozenten-App, Reparatur falscher Kaufkurse
     portfolio.seite_portfolio(ctx, fred, markt.lade_yahoo, markt_tab)
 
 

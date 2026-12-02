@@ -645,6 +645,18 @@ def treasury_kurs_prozent(r) -> float | None:
     return None
 
 
+PLAUSIBEL = (0.6, 1.6)          # Startkurs / heutiger Kurs muss in diesem Bereich liegen
+
+
+def plausibel(startkurs, kurs) -> bool:
+    """Startkurs passt zum heutigen Kurs (Faktor 0,6–1,6). Ohne heutigen Kurs: nur positive Werte."""
+    if startkurs is None or pd.isna(startkurs) or startkurs <= 0:
+        return False
+    if kurs is None or pd.isna(kurs) or kurs <= 0:
+        return True
+    return PLAUSIBEL[0] <= startkurs / kurs <= PLAUSIBEL[1]
+
+
 def startkurse(pi: dict, perf=None) -> pd.DataFrame:
     """Startkurse je Position: Einstandskurs aus «Portfolio» oder – falls nicht geliefert – zurückgerechnet aus dem
     aktuellen Kurs und der Rendite seit Start je Titel («Performance»). Spalten: klasse, ticker, isin, name, stueck, kurs,
@@ -659,15 +671,31 @@ def startkurse(pi: dict, perf=None) -> pd.DataFrame:
         if r["klasse"] not in ("Aktie", "Treasury"):
             continue
         sk, q = None, ""
-        if r.get("einstand") is not None and not pd.isna(r.get("einstand")):
-            sk, q = float(r["einstand"]), "Einstandskurs der Dozenten-App"
-        else:
+        kurs = r["kurs"] if r["kurs"] is not None and not pd.isna(r["kurs"]) else None
+        ein = r.get("einstand")
+        ein = None if ein is None or pd.isna(ein) else float(ein)
+        q_ = r.get("stueck")
+        # Update 31.1: Einstand nur übernehmen, wenn er zum heutigen Kurs passt (die Simulation läuft erst seit Tagen).
+        # Liefert die App den Gesamtbetrag der Position statt des Kurses, wird durch die Stückzahl geteilt.
+        je_stueck = ein / q_ if ein and q_ and not pd.isna(q_) else None
+        for kand, txt in ((ein, "Einstandskurs der Dozenten-App"), (je_stueck, "Einstand der Dozenten-App ÷ Stück"),
+                          (je_stueck * 100 if je_stueck and r["klasse"] == "Treasury" else None,
+                           "Einstand der Dozenten-App ÷ Nominal, in %")):
+            if kand is not None and plausibel(kand, kurs):
+                sk, q = kand, txt
+                break
+        if sk is None:
             rs = seit.get(_ticker_norm(r["ticker"])) if r["ticker"] else None
-            if rs is not None and r["kurs"] is not None and not pd.isna(r["kurs"]) and rs > -0.99:
-                sk, q = float(r["kurs"]) / (1 + rs), "aus Kurs und Rendite seit Start zurückgerechnet"
-        if r["klasse"] == "Treasury" and sk is not None and not 50 <= sk <= 200:
+            if rs is not None and kurs is not None and -0.5 < rs < 1.0:
+                kand = kurs / (1 + rs)
+                if plausibel(kand, kurs):
+                    sk, q = kand, "aus Kurs und Rendite seit Start zurückgerechnet"
+        if r["klasse"] == "Treasury" and sk is not None:
             kp_heute = treasury_kurs_prozent(r)
-            sk = sk * kp_heute / r["kurs"] if kp_heute and r["kurs"] else None   # gleiche Einheit wie heute, in %
+            if not 50 <= sk <= 200:
+                sk = sk * kp_heute / kurs if kp_heute and kurs else None    # gleiche Einheit wie heute, in %
+            if sk is not None and not 50 <= sk <= 200:
+                sk = None
         zeilen.append(dict(klasse=r["klasse"], ticker=r["ticker"], isin=r.get("isin"), name=r["name"], stueck=r["stueck"],
                            kurs=r["kurs"], startkurs=sk, quelle=q if sk is not None else "nicht verfügbar"))
     return pd.DataFrame(zeilen, columns=["klasse", "ticker", "isin", "name", "stueck", "kurs", "startkurs", "quelle"])
