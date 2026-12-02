@@ -50,8 +50,15 @@ def _lage(ctx, lade_kurse) -> dict:
             analysten = SNS.lade("unternehmen.json")[0] or {}
         except Exception:  # noqa: BLE001
             analysten = {}
+        try:                                  # Update 31: Simulationsportfolio FHGR (falls geladen) für die Einhaltung
+            import simulation_seite as SIMS
+
+            sim = SIMS.sim_bestand(abrufen=True)
+        except Exception:  # noqa: BLE001
+            sim = None
         lage = M.lage_bauen(ctx.tabellen, ctx.fred, kurse, ctx.hist, _r_aus_ctx(ctx), sp500=P.sp500_liste(),
-                            earnings=_quartalszahlen(aktien) if aktien else {}, perf_fn=P.performance_daten, analysten=analysten)
+                            earnings=_quartalszahlen(aktien) if aktien else {}, perf_fn=P.performance_daten, analysten=analysten,
+                            sim=sim)
         if fehlt:
             lage["fehler"].append("Keine Kurse für: " + ", ".join(fehlt))
     ss["mon_lage"] = (time.time(), stempel, lage)
@@ -444,6 +451,7 @@ def _schwellen(ctx, s):
             for i, k in enumerate(keys):
                 name, start, einheit, _ = M.SCHWELLEN[k]
                 neu[k] = cols[i % 3].number_input(f"{name} ({einheit})", value=float(s[k]), step=0.5 if abs(start) < 20 else 5.0,
+                                                  format="%.0f" if "Tag" in einheit or "Häuser" in einheit else "%.3f",
                                                   key=f"sw_{k}", help=f"Startwert {M.de(start, 1)}")
         if st.form_submit_button("Schwellen speichern", type="primary"):
             if neu["verlust_handeln"] > neu["verlust_pruefen"]:
