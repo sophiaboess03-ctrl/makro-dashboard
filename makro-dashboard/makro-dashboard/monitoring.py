@@ -84,6 +84,8 @@ SCHWELLEN = {
 
 # Was bei welchem Signal zu prüfen ist (steht in Mail und App beim Fall)
 HINWEIS = {
+    "sim_abgleich": "Seite «Simulationsportfolio FHGR» → Abgleich: fehlende Buchungen erfassen oder Startkurse übernehmen, "
+                    "damit unser Tracker mit denselben Zahlen rechnet.",
     "verlust": "Gilt die Kauf-These noch? Halten, nachkaufen oder verkaufen – Entscheid mit Begründung festhalten.",
     "drawdown": "Rückgang einordnen: Markt, Sektor oder titelspezifisch (News, Zahlen)? These prüfen.",
     "rel_schwach": "Titelspezifische Schwäche? News und Gewinnschätzungen prüfen; allenfalls durch einen anderen Titel im Sektor ersetzen.",
@@ -639,6 +641,49 @@ def signale_einhaltung(lage: dict, s: dict, bekannt: set) -> list[dict]:
     return out
 
 
+SIM_QUELLE = "Simulationsportfolio FHGR"
+
+
+def lage_sim(lage: dict) -> dict:
+    """Lage mit dem Simulationsportfolio FHGR als Bestand (für signale_einhaltung)."""
+    sim = lage["sim"]
+    return dict(lage, b=sim["b"], total=float(sim["total"]), cash=float(sim["cash"] or 0.0), hat_tx=True)
+
+
+def signale_einhaltung_sim(lage: dict, s: dict, bekannt: set) -> list[dict]:
+    """Einhaltung (IPS-Bänder, Taktik, Duration, Titel-Maximum, Mandat, Sektoren) für das offizielle Simulationsportfolio.
+    Gleiche Schlüssel wie für unseren Tracker – offene Fälle laufen nahtlos weiter, der Text nennt die Quelle."""
+    stand = lage["sim"].get("datum")
+    q = f" Quelle: {SIM_QUELLE} (Dozenten-App{', Stand ' + str(stand) if stand else ''})."
+    return [dict(x, text=(x["text"] + q).strip()) for x in signale_einhaltung(lage_sim(lage), s, bekannt)]
+
+
+def signale_sim_abgleich(lage: dict, bekannt: set) -> list[dict]:
+    """Unser Tracker (Transaktionen) weicht vom Simulationsportfolio ab → «Prüfen» (Buchung fehlt, doppelt, andere Stückzahl)."""
+    sim = lage["sim"]
+    if not lage.get("hat_tx") or sim.get("pi") is None:
+        return []
+    try:
+        import portfolio as P
+        import simulation_api as S
+
+        pos = P.positionen(lage["tx"])[0]
+        eigen = pd.DataFrame([dict(klasse=p["klasse"], ticker=p["ticker"], name=p["name"], menge=p["menge"]) for p in pos.values()],
+                             columns=["klasse", "ticker", "name", "menge"])
+        ab = S.abgleich(sim["pi"]["positionen"], eigen)
+    except Exception as e:  # noqa: BLE001
+        lage.setdefault("fehler", []).append(f"Abgleich Simulationsportfolio: {type(e).__name__}")
+        return []
+    abw = ab[ab["Status"].isin(["Abweichung", "Nur Dozenten-App", "Nur unser Tracker"])] if len(ab) else ab
+    if not len(abw):
+        return []
+    liste = "; ".join(f"{z['Titel']}: {z['Status']}" + (f" ({de(z['Differenz'], 0, True)} Stück)" if z["Status"] == "Abweichung" else "")
+                      for _, z in abw.head(8).iterrows())
+    return [_sig("sim:abgleich", "Einhaltung", "Allokation", f"Unser Tracker weicht vom {SIM_QUELLE} ab ({len(abw)} Titel)",
+                 f"{liste}{' …' if len(abw) > 8 else ''}. Seite «{SIM_QUELLE}» → Abgleich: Buchungen nachtragen bzw. "
+                 "Startkurse übernehmen.", "Prüfen", "sim_abgleich", len(abw), "Titel", "oben")]
+
+
 def signale_sektor_trigger(lage: dict, bekannt: set) -> list[dict]:
     import sektoren as SK
 
@@ -726,14 +771,17 @@ def ticker_benoetigt(tabellen: dict) -> tuple[str, ...]:
 
 
 def lage_bauen(tabellen: dict, fred: dict, kurse: dict, hist: dict, r: dict, sp500: dict | None = None,
-               earnings: dict | None = None, mit_risiko: bool = True, perf_fn=None, analysten: dict | None = None) -> dict:
-    """r: Ergebnis von pipeline.berechne (oder gleichwertig aus dem App-Kontext). kurse: Titel, ETFs und Marktkurse."""
+               earnings: dict | None = None, mit_risiko: bool = True, perf_fn=None, analysten: dict | None = None,
+               sim: dict | None = None) -> dict:
+    """r: Ergebnis von pipeline.berechne (oder gleichwertig aus dem App-Kontext). kurse: Titel, ETFs und Marktkurse.
+    sim (Update 31): Simulationsportfolio FHGR aus der Dozenten-App (dict b, total, cash, datum) – ist es da, prüfen die
+    Einhaltungsregeln (IPS, Taktik, Sektoren, Titel-Maximum …) das offizielle Portfolio statt unseres Trackers."""
     import ips as IPS
     import portfolio as P
 
     lage = dict(tabellen=tabellen, fred=fred, kurse=kurse, hist=hist or {}, r=r, ips=r["ips"], alloc=r["alloc"],
                 sek_index=r["sek_index"], sp500=sp500 or {}, earnings=earnings or {}, hat_tx=False, fehler=[],
-                analysten=analysten or {})
+                analysten=analysten or {}, sim=sim)
     tx = P.transaktionen(tabellen.get("transaktionen"))
     kapital, _ = P._einstellungen(tabellen.get("einstellungen"))
     heute = pd.Timestamp.today().normalize()
@@ -794,6 +842,13 @@ def snapshot(lage: dict) -> dict:
         out["ist"] = (f"{de(b.loc[b['klasse'] == 'Aktie', 'wert'].sum() / t * 100, 3)} / "
                       f"{de(b.loc[b['klasse'] == 'Treasury', 'wert'].sum() / t * 100, 3)} / {de(lage['cash'] / t * 100, 3)}")
         out["portfoliowert"] = round(t, 0)
+    sim = lage.get("sim")
+    if sim is not None and sim.get("b") is not None and sim.get("total"):
+        b, t = sim["b"], float(sim["total"])
+        out["ist_simulation"] = (f"{de(b.loc[b['klasse'] == 'Aktie', 'wert'].sum() / t * 100, 3)} / "
+                                 f"{de(b.loc[b['klasse'] == 'Treasury', 'wert'].sum() / t * 100, 3)} / "
+                                 f"{de(float(sim['cash'] or 0) / t * 100, 3)}")
+        out["wert_simulation"] = round(t, 0)
     try:
         out["rote_indikatoren"] = int((r["status"]["ampel"] == L.ROT).sum())
         sz = r["szen"]
@@ -809,7 +864,12 @@ def alle_signale(lage: dict, s: dict, bekannt: set) -> list[dict]:
                          lage.get("earnings"), lage.get("pf_faktor"))
     out += signale_analysten(lage.get("aktien_liste") or [], lage.get("analysten"), lage["kurse"], s, bekannt)
     out += signale_watchlist(watchlist(lage["tabellen"].get("watchlist")), lage["kurse"], s, bekannt)
-    out += signale_einhaltung(lage, s, bekannt)
+    sim = lage.get("sim")
+    if sim is not None and sim.get("b") is not None and (sim.get("total") or 0) > 0:
+        out += signale_einhaltung_sim(lage, s, bekannt)
+        out += signale_sim_abgleich(lage, bekannt)
+    else:
+        out += signale_einhaltung(lage, s, bekannt)
     out += signale_sektor_trigger(lage, bekannt)
     out += signale_ips_annahmen(lage, s, bekannt)
     out += signale_makro(lage["r"])

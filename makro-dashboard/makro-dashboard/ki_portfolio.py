@@ -27,8 +27,20 @@ from makro import config as C
 from storage import jetzt, zahl
 
 MODELL = "claude-sonnet-5-5"
-MAX_OUT = 6000
+MAX_OUT = 8000
 BESTAND = "__bestand__"
+SIM = "__simulation__"          # Update 31: offizielles Simulationsportfolio FHGR (Dozenten-App)
+SIM_NAME = "Simulationsportfolio FHGR"
+
+
+def _sim(abrufen: bool = False) -> dict | None:
+    """Simulationsportfolio FHGR aus der Lese-Schnittstelle (dict mit pi, b, total, cash, datum) oder None."""
+    try:
+        import simulation_seite as SS
+
+        return SS.sim_bestand(abrufen=abrufen)
+    except Exception:  # noqa: BLE001
+        return None
 STUFEN = ["Info", "Prüfen", "Handeln"]
 SCHWERE = ["hoch", "mittel", "tief"]
 OPS = ("<", ">", "<=", ">=")
@@ -271,6 +283,10 @@ def quellen(tabellen: dict) -> tuple[list[str], dict]:
     import portfolio as P
 
     ids, namen = [], {}
+    sim = _sim()
+    if sim is not None:
+        ids.append(SIM)
+        namen[SIM] = f"{SIM_NAME} (Dozenten-App, Stand {sim.get('datum') or 'aktuell'})"
     tx = P.transaktionen(tabellen.get("transaktionen"))
     if len(tx):
         ids.append(BESTAND)
@@ -291,9 +307,14 @@ def quelle_hash(tabellen: dict, qid: str) -> str:
         tx = P.transaktionen(tabellen.get("transaktionen"))
         if not len(tx):
             return ""
-        pos = P.positionen(tx)[0]
-        roh = json.dumps(sorted((str(k), round(float(v), 4)) for k, v in zip(pos["ticker"], pos["menge"])) if len(pos) else [],
-                         default=str)
+        pos = P.positionen(tx)[0]            # dict {schlüssel: position} (Update 31: früher fälschlich als Tabelle gelesen)
+        roh = json.dumps(sorted((str(p["ticker"]), round(float(p["menge"]), 4)) for p in pos.values()), default=str)
+    elif qid == SIM:
+        sim = _sim()
+        if sim is None:
+            return ""
+        b = sim["b"]
+        roh = json.dumps(sorted((str(t), round(float(m or 0), 4)) for t, m in zip(b["ticker"], b["menge"])), default=str)
     else:
         gs = A.portfolios(tabellen.get("analysen"))
         if qid not in set(gs["id"]):
@@ -305,10 +326,32 @@ def quelle_hash(tabellen: dict, qid: str) -> str:
     return hashlib.sha1(roh.encode()).hexdigest()[:12]
 
 
+def _hash_sicher(tabellen: dict, qid: str) -> str:
+    try:
+        return quelle_hash(tabellen, qid)
+    except Exception:  # noqa: BLE001 – ein Fehler beim Fingerabdruck darf die Analyse nie verwerfen
+        return ""
+
+
 def _portfolio_laden(ctx, qid: str, fred: dict, lade_kurse) -> dict | None:
     import analyse as A
 
     tab = ctx.tabellen
+    if qid == SIM:
+        sim = _sim(abrufen=True)
+        if sim is None:
+            return None
+        b = sim["b"]
+        ak = b[b["klasse"] == "Aktie"]
+        a_ = pd.DataFrame({"Ticker": ak["ticker"].astype(str).tolist(), "Menge": ak["menge"].astype(float).tolist(),
+                           "Betrag USD": [None] * len(ak)})
+        tr = b[b["klasse"] == "Treasury"]
+        t_ = pd.DataFrame({"Laufzeit": [A.baender(T if T == T else None, n) for T, n in zip(tr["restlaufzeit"], tr["name"])],
+                           "Betrag USD": tr["wert"].round(0).tolist(), "Kupon %": tr["kupon"].tolist(),
+                           "Fälligkeit": tr["faelligkeit"].tolist(), "Kurs %": [None] * len(tr),
+                           "Bezeichnung": tr["name"].astype(str).tolist(), "ISIN": tr["isin"].tolist()})
+        return dict(name=SIM_NAME, aktien=a_, treas=A._treas_df(t_), cash=max(0.0, float(sim["cash"] or 0.0)),
+                    kapital=float(sim["total"] or 0.0), pct=None, rest=False)
     if qid == BESTAND:
         v = A.portfolio_vorlage(tab, fred, lade_kurse)
         if v is None:
@@ -383,7 +426,9 @@ def material(ctx, qid: str, fred: dict, lade_kurse) -> dict | None:
     teile.append(
         f"Heute: {pd.Timestamp.today():%d.%m.%Y} · Simulationsstart (Kauf): {start:%d.%m.%Y}\n"
         f"## Portfolio: {q['name']} – "
-        + ("gehaltener Bestand" if qid == BESTAND else "geplantes Analyseportfolio (noch nicht gekauft)") + "\n"
+        + ("gehaltener Bestand (unser Tracker)" if qid == BESTAND else
+           "offizielles Simulationsportfolio der FHGR (Positionen und Cash laut Dozenten-App)" if qid == SIM else
+           "geplantes Analyseportfolio (noch nicht gekauft)") + "\n"
         f"Kapital {_de(q['kapital'], 0)} USD · bewertet {_de(total, 0)} USD · Kurse vom {zeit}\n"
         f"Aufteilung investiert: Aktien {_de(ak_w / total * 100, 1)} % · Treasuries {_de(tr_w / total * 100, 1)} % · "
         f"Cash {_de(cash / total * 100, 1)} %"
@@ -910,8 +955,8 @@ def _beobachten(ctx, a: dict, fred: dict, kurse: dict, bestand):
             ctx.speichern(T_PUNKTE, neu, f"{len(neu)} KI-Beobachtungspunkt(e) ins Monitoring übernommen.")
 
 
-def bereich_portfolio(ctx, fred: dict, lade_kurse):
-    """Reiter «KI-Analyse» auf der Seite Portfolio."""
+def bereich_portfolio(ctx, fred: dict, lade_kurse, fest: str | None = None):
+    """Reiter «KI-Analyse» auf der Seite Portfolio (fest=SIM: nur das Simulationsportfolio FHGR, ohne Auswahl)."""
     import streamlit as st
 
     import ki
@@ -920,6 +965,9 @@ def bereich_portfolio(ctx, fred: dict, lade_kurse):
     st.markdown("**KI-Analyse des Portfolios** · Schwachpunkte und worauf wir achten müssen, wenn sich etwas verschiebt – "
                 "die Vorschläge lassen sich als Beobachtungspunkte ins Monitoring übernehmen.")
     ids, namen = quellen(ctx.tabellen)
+    if fest is not None and fest not in ids:
+        st.info("Das Simulationsportfolio FHGR ist noch nicht geladen – oben «Neu laden» oder kurz warten.")
+        return
     if not ids:
         st.info("Noch kein Portfolio zum Analysieren: Entweder Transaktionen erfassen oder auf der Seite «Analyse» ein "
                 "Analyseportfolio speichern.")
@@ -929,7 +977,11 @@ def bereich_portfolio(ctx, fred: dict, lade_kurse):
     if ss.get("kp_quelle") not in ids:
         ss["kp_quelle"] = standard
     c1, c2, c3 = st.columns([2.4, 1.2, 1])
-    qid = c1.selectbox("Portfolio", ids, format_func=namen.get, key="kp_quelle")
+    if fest is not None:
+        qid = fest
+        c1.markdown(f"**Portfolio:** {namen.get(fest, fest)}")
+    else:
+        qid = c1.selectbox("Portfolio", ids, format_func=namen.get, key="kp_quelle")
     liste = analysen(ctx.tabellen.get(T_ANALYSE), qid)
     api, modell = _api_key(), _modell()
     b = ki.app_budget(api, modell)
@@ -954,21 +1006,30 @@ def bereich_portfolio(ctx, fred: dict, lade_kurse):
                          f"{_de(kosten_schaetzung(pr, modell), 2)} USD")
                 st.write("KI analysiert (dauert 30–90 Sekunden) …")
                 text = b.anfrage(pr, "Portfolio-Analyse", max_tokens=MAX_OUT, schaetzung_out=4500, timeout=300)
+                if text is not None and ki.json_aus(text) is None and b.letzter_stop == "max_tokens":
+                    st.write("Antwort war zu lang und wurde abgeschnitten – zweiter Versuch mit mehr Platz …")
+                    text = b.anfrage(pr + "\n\nWICHTIG: Antworte knapp (höchstens 8 Schwachpunkte und 10 Beobachtungspunkte), "
+                                     "nur das JSON.", "Portfolio-Analyse", max_tokens=MAX_OUT * 2, schaetzung_out=6000, timeout=300)
                 ki.app_protokoll(b)
                 if text is None:
                     stat.update(label="KI nicht verfügbar: " + ("; ".join(b.fehler) or "unbekannt"), state="error")
                     return
-                erg = pruefe_antwort(ki.json_aus(text), mat)
+                j = ki.json_aus(text)
+                if j is None:
+                    stat.update(label="Die KI-Antwort war kein vollständiges JSON" + (" (abgeschnitten)" if b.letzter_stop ==
+                                "max_tokens" else "") + " – bitte nochmals starten.", state="error")
+                    return
+                erg = pruefe_antwort(j, mat)
                 stat.update(label="Analyse fertig – wird gespeichert.", state="complete")
             except Exception as e:  # noqa: BLE001
                 stat.update(label=f"Analyse fehlgeschlagen: {e}", state="error")
                 return
         aid = uuid.uuid4().hex[:10]
-        ctx.speichern(T_ANALYSE, [dict(zeit=jetzt(), person=ctx.person, id=aid, quelle="bestand" if qid == BESTAND else "analyse",
+        ctx.speichern(T_ANALYSE, [dict(zeit=jetzt(), person=ctx.person, id=aid, quelle={BESTAND: "bestand", SIM: "simulation"}.get(qid, "analyse"),
                                        quelle_id=qid, quelle_name=mat["name"], modell=modell,
                                        ergebnis=json.dumps(erg, ensure_ascii=False, default=str),
                                        kennzahlen=json.dumps(mat["kennzahlen"], ensure_ascii=False, default=str),
-                                       hash=quelle_hash(ctx.tabellen, qid))], "KI-Analyse gespeichert.")
+                                       hash=_hash_sicher(ctx.tabellen, qid))], "KI-Analyse gespeichert.")
         return
 
     if not liste:
@@ -982,7 +1043,7 @@ def bereich_portfolio(ctx, fred: dict, lade_kurse):
             i = 0
         a = liste[i]
         e, k = a["ergebnis"], a["kennzahlen"]
-        veraltet = a["hash"] and a["hash"] != quelle_hash(ctx.tabellen, qid)
+        veraltet = a["hash"] and a["hash"] != _hash_sicher(ctx.tabellen, qid)
         st.caption(f"Analyse vom {_datum(a['zeit'])} (UTC) · {a['person']} · {a['modell']}"
                    + (f" · Stand: {k.get('titel')} Titel, Aktien/Treasuries/Cash {k.get('aktien')} / {k.get('treas')} / {k.get('cash')} %, "
                       f"Vola {_de(k.get('vola'), 1)} %, Beta {_de(k.get('beta'), 2)}" if k else ""))

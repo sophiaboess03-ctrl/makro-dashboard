@@ -22,7 +22,7 @@ SEITEN_BEREICHE = {
     "gesamtbild": "Gesamtbild",
     "ic": "Investment Committee",
     "portfolio": "Portfolio",
-    "simulation": "Simulation (Dozent)",
+    "simulation": "Simulationsportfolio FHGR",
     "benchmark": "Benchmark-Vergleich",
     "unternehmen": "Unternehmen",
     "analyse": "Analyse",

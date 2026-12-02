@@ -174,7 +174,13 @@ ALIAS = {
     "kurs": ["aktuellerkurs", "kurs", "schlusskurs", "letzterkurs", "preis", "price", "lastprice", "last"],
     "wert": ["marktwert", "marketvalue", "positionswert", "wert", "value", "betrag", "amount"],
     "gewicht": ["istgewicht", "gewicht", "anteil", "weight", "portfoliogewicht"],
-    "einstand": ["einstandskurs", "kaufkurs", "einstand", "avgprice", "durchschnittskurs"],
+    "einstand": ["einstandskurs", "startkurs", "anfangskurs", "kaufkurs", "einstiegskurs", "einstandspreis", "kaufpreis",
+                 "einstand", "avgprice", "averageprice", "avgcost", "durchschnittskurs", "buyprice", "purchaseprice", "entryprice",
+                 "kursstart", "kursbeikauf", "kurskauf"],
+    "einstandswert": ["einstandswert", "kaufwert", "investiert", "kostenbasis", "costbasis", "einstandsbetrag", "anschaffungswert"],
+    "kupon": ["kupon", "coupon", "couponrate", "nominalzins", "zinssatz", "zins"],
+    "faelligkeit": ["faelligkeit", "maturity", "maturitydate", "verfall", "verfalldatum", "laufzeitende", "faelligkeitsdatum",
+                    "rueckzahlung", "endfaelligkeit"],
     "total": ["gesamtvermoegen", "gesamtwert", "totalvermoegen", "vermoegen", "portfoliowert", "nav", "total", "totalvalue",
               "gesamt", "wertportfolio"],
     "cash": ["cash", "liquiditaet", "kasse", "barbestand", "geld", "cashbestand", "kontostand"],
@@ -491,11 +497,19 @@ def positionen_df(p) -> tuple[pd.DataFrame, pd.DataFrame | None, str]:
         if len(w) and w.abs().max() <= 1:
             tag_pct, tag_usd = tag_usd, None
     d = pd.DataFrame(index=roh.index)
+    for a in ("einstand", "einstandswert", "kupon", "faelligkeit"):
+        m[a] = spalte([c for c in cols if c not in {v for v in m.values() if v}], a)
     for a in ("ticker", "isin", "name", "klasse", "sektor"):
         d[a] = roh[m[a]].map(_text) if m[a] else None
     for a in ("stueck", "kurs", "wert"):
         d[a] = roh[m[a]].map(zahl) if m[a] else None
     d["gewicht"] = _als_prozent(roh[m["gewicht"]].map(zahl)) if m["gewicht"] else None
+    d["einstand"] = roh[m["einstand"]].map(zahl) if m["einstand"] else None
+    if m["einstand"] is None and m["einstandswert"]:
+        ew = roh[m["einstandswert"]].map(zahl)
+        d["einstand"] = [w / q if w is not None and q else None for w, q in zip(ew, d["stueck"])]
+    d["kupon_roh"] = roh[m["kupon"]].map(zahl) if m["kupon"] else None
+    d["faellig_roh"] = roh[m["faelligkeit"]].map(_text) if m["faelligkeit"] else None
     d["tag_usd"] = roh[tag_usd].map(zahl) if tag_usd else None
     d["tag_pct"] = roh[tag_pct].map(zahl) * 100 if tag_pct else None
     if d["isin"].isna().all():
@@ -505,7 +519,56 @@ def positionen_df(p) -> tuple[pd.DataFrame, pd.DataFrame | None, str]:
         d["wert"] = d["stueck"] * d["kurs"]
     d["klasse"] = d.apply(lambda r: _klasse_raten(r.to_dict()), axis=1)
     d["sektor_app"] = d["sektor"].map(lambda s: sektor_name(s) if s else None)
+    det = [treasury_details(r) if r["klasse"] == "Treasury" else (None, None) for _, r in d.iterrows()]
+    d["kupon"] = [k for k, _ in det]
+    d["faelligkeit"] = [f for _, f in det]
     return d, roh, " › ".join(schoen(x) for x in pf)
+
+
+_MONATE_EN = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def _datum_lesen(t) -> pd.Timestamp | None:
+    """«2029-11-15», «15.11.2029», «11/15/2029», «11/15/29», «Nov 15 2029», «15-Nov-2029» → Timestamp."""
+    if t is None:
+        return None
+    if isinstance(t, (int, float)) and not isinstance(t, bool):
+        return None
+    s = str(t).strip()
+    for rx, f in ((r"(\d{4})-(\d{2})-(\d{2})", lambda m: (int(m[1]), int(m[2]), int(m[3]))),
+                  (r"(\d{1,2})\.(\d{1,2})\.(\d{4})", lambda m: (int(m[3]), int(m[2]), int(m[1]))),
+                  (r"(\d{1,2})/(\d{1,2})/(\d{4})", lambda m: (int(m[3]), int(m[1]), int(m[2]))),
+                  (r"(\d{1,2})/(\d{1,2})/(\d{2})\b", lambda m: (2000 + int(m[3]), int(m[1]), int(m[2]))),
+                  (r"([A-Za-z]{3})[a-z]*\.? (\d{1,2}),? (\d{4})", lambda m: (int(m[3]), _MONATE_EN.get(m[1].lower()), int(m[2]))),
+                  (r"(\d{1,2})[- ]([A-Za-z]{3})[a-z]*[- ](\d{4})", lambda m: (int(m[3]), _MONATE_EN.get(m[2].lower()), int(m[1])))):
+        m = re.search(rx, s)
+        if m:
+            try:
+                j, mo, ta = f(m)
+                return pd.Timestamp(year=j, month=mo, day=ta) if mo else None
+            except (ValueError, TypeError):
+                continue
+    return None
+
+
+def treasury_details(r) -> tuple[float | None, pd.Timestamp | None]:
+    """(Kupon in %, Fälligkeit) einer Treasury – aus eigenen Feldern oder aus dem Namen
+    («US Treasury 4.25% 15.11.2029», «T 4 1/4 11/15/29», «T 4.25 11/15/29»)."""
+    kupon = r.get("kupon_roh") if hasattr(r, "get") else None
+    kupon = None if kupon is None or (isinstance(kupon, float) and math.isnan(kupon)) else float(kupon)
+    if kupon is not None and kupon < 0.2:
+        kupon *= 100                                    # 0.0425 → 4.25
+    faellig = _datum_lesen(r.get("faellig_roh")) if hasattr(r, "get") else None
+    name = " ".join(str(r.get(c) or "") for c in ("name", "ticker")) if hasattr(r, "get") else ""
+    if kupon is None:
+        m = re.search(r"(\d{1,2}(?:[.,]\d+)?)\s?%", name) or re.search(r"\bT\s+(\d{1,2}(?:\.\d+)?)(?:\s+(\d)/(\d))?\s", name + " ")
+        if m:
+            kupon = float(m.group(1).replace(",", "."))
+            if m.lastindex and m.lastindex >= 3 and m.group(2):
+                kupon += int(m.group(2)) / int(m.group(3))
+    if faellig is None:
+        faellig = _datum_lesen(name)
+    return kupon, faellig
 
 
 def portfolio_info(p) -> dict:
@@ -525,6 +588,89 @@ def portfolio_info(p) -> dict:
     tag = float(pos["tag_usd"].sum()) if len(pos) and pos["tag_usd"].notna().any() else zahl(finde(top, TAG_SPALTE))
     return dict(total=total, cash=cash, datum=datum, positionen=pos, roh=roh, pfad=pfad, wert_pos=wert_pos, tag_usd=tag,
                 anzahl=len(pos))
+
+
+def bestand_df(pi: dict, sp500: dict | None = None, heute: pd.Timestamp | None = None, sektor_ersatz: dict | None = None) -> pd.DataFrame:
+    """Positionen des Simulationsportfolios im Format von portfolio.bewerte (für Monitoring-Regeln und Sektorprüfung):
+    klasse ('Aktie'/'Treasury'), ticker (BRK-B statt BRK.B), name, sektor (Namen des Dashboards), menge, kurs, wert,
+    restlaufzeit, duration, kupon, faelligkeit."""
+    import portfolio as P
+
+    heute = heute or pd.Timestamp.today().normalize()
+    zeilen = []
+    for _, r in pi["positionen"].iterrows():
+        kl = r["klasse"]
+        if kl not in ("Aktie", "Treasury"):
+            continue
+        t = str(r["ticker"] or r["name"] or r["isin"] or "").strip()
+        if kl == "Aktie":
+            t = t.upper().replace(".", "-").replace("/", "-")
+        sek = _text(r.get("sektor_app"))
+        if kl == "Aktie" and not sek:
+            sek = (sektor_ersatz or {}).get(t) or ((sp500 or {}).get(t) or ("", ""))[1] or ""
+        wert = r["wert"] if r["wert"] is not None and not pd.isna(r["wert"]) else None
+        if wert is None and r["stueck"] is not None and r["kurs"] is not None:
+            wert = r["stueck"] * r["kurs"] / (100 if kl == "Treasury" else 1)
+        T = dur = None
+        if kl == "Treasury" and r.get("faelligkeit") is not None and not pd.isna(r.get("faelligkeit")):
+            T = max(0.0, (pd.Timestamp(r["faelligkeit"]) - heute).days / 365.25)
+            kp = treasury_kurs_prozent(r)
+            if T > 0 and kp and r.get("kupon") is not None:
+                try:
+                    y = P.rendite(float(r["kupon"]), T, kp)
+                    dur = P.mod_duration(float(r["kupon"]), T, y)
+                except Exception:  # noqa: BLE001
+                    dur = None
+        name = r["name"] or t
+        if kl == "Treasury" and r.get("isin") and str(r["isin"]) not in str(name):
+            name = f"{name} – {r['isin']}"
+        zeilen.append(dict(klasse=kl, ticker=t, name=name, sektor=sek or "", menge=r["stueck"], kurs=r["kurs"],
+                           wert=float(wert or 0.0), restlaufzeit=T, duration=dur, kupon=r.get("kupon"),
+                           faelligkeit=r.get("faelligkeit"), isin=r.get("isin")))
+    return pd.DataFrame(zeilen, columns=["klasse", "ticker", "name", "sektor", "menge", "kurs", "wert", "restlaufzeit", "duration",
+                                         "kupon", "faelligkeit", "isin"])
+
+
+def treasury_kurs_prozent(r) -> float | None:
+    """Kurs einer Treasury in % des Nominals – aus dem Kurs (falls zwischen 50 und 200) oder aus Marktwert / Stück."""
+    k = r.get("kurs")
+    if k is not None and not pd.isna(k) and 50 <= k <= 200:
+        return float(k)
+    w, q = r.get("wert"), r.get("stueck")
+    if w and q and not pd.isna(w) and not pd.isna(q):
+        for f in (100, 0.1, 0.01):                       # Nominal in USD, Stück à 1'000, Stück à 100
+            kp = w / q * f
+            if 50 <= kp <= 200:
+                return kp
+    return None
+
+
+def startkurse(pi: dict, perf=None) -> pd.DataFrame:
+    """Startkurse je Position: Einstandskurs aus «Portfolio» oder – falls nicht geliefert – zurückgerechnet aus dem
+    aktuellen Kurs und der Rendite seit Start je Titel («Performance»). Spalten: klasse, ticker, isin, name, stueck, kurs,
+    startkurs, quelle."""
+    rl = renditen_lang(perf) if perf is not None else pd.DataFrame(columns=["ebene", "name", "seite", "periode", "wert"])
+    seit = {}
+    if len(rl):
+        t = rl[(rl["ebene"] == "Titel") & (rl["seite"] == "Composite") & (rl["periode"] == "Seit Start")]
+        seit = {_ticker_norm(n): w for n, w in zip(t["name"], t["wert"])}
+    zeilen = []
+    for _, r in pi["positionen"].iterrows():
+        if r["klasse"] not in ("Aktie", "Treasury"):
+            continue
+        sk, q = None, ""
+        if r.get("einstand") is not None and not pd.isna(r.get("einstand")):
+            sk, q = float(r["einstand"]), "Einstandskurs der Dozenten-App"
+        else:
+            rs = seit.get(_ticker_norm(r["ticker"])) if r["ticker"] else None
+            if rs is not None and r["kurs"] is not None and not pd.isna(r["kurs"]) and rs > -0.99:
+                sk, q = float(r["kurs"]) / (1 + rs), "aus Kurs und Rendite seit Start zurückgerechnet"
+        if r["klasse"] == "Treasury" and sk is not None and not 50 <= sk <= 200:
+            kp_heute = treasury_kurs_prozent(r)
+            sk = sk * kp_heute / r["kurs"] if kp_heute and r["kurs"] else None   # gleiche Einheit wie heute, in %
+        zeilen.append(dict(klasse=r["klasse"], ticker=r["ticker"], isin=r.get("isin"), name=r["name"], stueck=r["stueck"],
+                           kurs=r["kurs"], startkurs=sk, quelle=q if sk is not None else "nicht verfügbar"))
+    return pd.DataFrame(zeilen, columns=["klasse", "ticker", "isin", "name", "stueck", "kurs", "startkurs", "quelle"])
 
 
 ZIEL = ["ziel", "zielgewicht", "taktik", "taktisch", "soll", "sollgewicht", "target", "targetweight", "vorgabe"]
@@ -707,17 +853,22 @@ def _ticker_norm(t) -> str:
     return re.sub(r"[.\-/ ]", "", s)
 
 
+def titel_schluessel(klasse, ticker, name, isin=None) -> str:
+    """Gemeinsamer Schlüssel für Dozenten-App und Tracker: Aktien über den Ticker (BRK.B = BRK-B), Treasuries über die ISIN
+    (aus Feld, Name oder Ticker), sonst über den Namen."""
+    if klasse == "Treasury":
+        i = isin if isinstance(isin, str) and ISIN_RE.fullmatch(isin or "") else None
+        if not i:
+            m = ISIN_RE.search(f"{ticker} {name}")
+            i = m.group(1) if m else None
+        return "T:" + (i or norm(name or ticker))
+    return "A:" + _ticker_norm(ticker or name)
+
+
 def abgleich(api_pos: pd.DataFrame, eigen: pd.DataFrame) -> pd.DataFrame:
     """Vergleicht Stückzahlen je Titel. eigen: Spalten klasse ('Aktie'/'Treasury'), ticker, name, menge.
     Aktien über den Ticker (BRK.B = BRK-B), Treasuries über die ISIN (aus Name/Ticker), sonst über den Namen."""
-    def schluessel(klasse, ticker, name, isin=None):
-        if klasse == "Treasury":
-            i = isin if isinstance(isin, str) and ISIN_RE.fullmatch(isin or "") else None
-            if not i:
-                m = ISIN_RE.search(f"{ticker} {name}")
-                i = m.group(1) if m else None
-            return "T:" + (i or norm(name or ticker))
-        return "A:" + _ticker_norm(ticker or name)
+    schluessel = titel_schluessel
 
     a = {}
     for _, r in api_pos.iterrows():
@@ -746,7 +897,7 @@ def abgleich(api_pos: pd.DataFrame, eigen: pd.DataFrame) -> pd.DataFrame:
         zeilen.append(dict(Klasse=x.get("klasse") or y.get("klasse"), Titel=x.get("titel") or y.get("titel"),
                            **{"Stück Dozenten-App": api, "Stück unser Tracker": eig, "Differenz": diff if x and y else None,
                               "Kurs Dozenten-App": x.get("kurs"), "Marktwert Dozenten-App": x.get("wert") if x else None,
-                              "Status": status}))
+                              "Status": status, "_k": k}))
     df = pd.DataFrame(zeilen)
     if len(df):
         df["_o"] = df["Status"].map({"Abweichung": 0, "Nur Dozenten-App": 1, "Nur unser Tracker": 2}).fillna(3)

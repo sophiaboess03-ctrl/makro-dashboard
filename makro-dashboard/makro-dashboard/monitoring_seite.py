@@ -50,8 +50,15 @@ def _lage(ctx, lade_kurse) -> dict:
             analysten = SNS.lade("unternehmen.json")[0] or {}
         except Exception:  # noqa: BLE001
             analysten = {}
+        try:                                  # Update 31: Simulationsportfolio FHGR (falls geladen) für die Einhaltung
+            import simulation_seite as SIMS
+
+            sim = SIMS.sim_bestand(abrufen=True)
+        except Exception:  # noqa: BLE001
+            sim = None
         lage = M.lage_bauen(ctx.tabellen, ctx.fred, kurse, ctx.hist, _r_aus_ctx(ctx), sp500=P.sp500_liste(),
-                            earnings=_quartalszahlen(aktien) if aktien else {}, perf_fn=P.performance_daten, analysten=analysten)
+                            earnings=_quartalszahlen(aktien) if aktien else {}, perf_fn=P.performance_daten, analysten=analysten,
+                            sim=sim)
         if fehlt:
             lage["fehler"].append("Keine Kurse für: " + ", ".join(fehlt))
     ss["mon_lage"] = (time.time(), stempel, lage)

@@ -38,6 +38,23 @@ SYSTEM = ("Du arbeitest für ein studentisches Team, das in einer Portfoliosimul
           "Verwende nur Fakten aus dem gelieferten Material und erfinde nichts.")
 
 
+def api_fehlertext(r) -> str:
+    """Verständliche Meldung zu einer Fehlerantwort der Claude-API (mit der Meldung der API selbst)."""
+    code = r.status_code
+    try:
+        msg = ((r.json() or {}).get("error") or {}).get("message") or ""
+    except Exception:  # noqa: BLE001
+        msg = (r.text or "")[:200]
+    tipp = {400: "Anfrage ungültig (z. B. Modellname im Secret «anthropic_model_analyse» falsch)",
+            401: "API-Key ungültig – Streamlit-Secret «anthropic_api_key» prüfen",
+            403: "API-Key ohne Berechtigung für dieses Modell",
+            404: "Modell nicht gefunden – Secret «anthropic_model_analyse» prüfen oder löschen",
+            413: "Anfrage zu gross",
+            429: "Rate-Limit oder Guthaben der Claude Console aufgebraucht",
+            500: "Fehler bei Anthropic", 529: "Claude ist gerade überlastet – in ein paar Minuten nochmals"}.get(code, "")
+    return f"HTTP {code}" + (f" – {tipp}" if tipp else "") + (f" ({msg[:200]})" if msg else "")
+
+
 def monat_jetzt() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
@@ -83,6 +100,7 @@ class Budget:
         self.deckel, self.vorher = float(deckel_usd), float(schon_verbraucht)
         self.posten: dict[str, list] = {}   # zweck → [aufrufe, input, output, usd]
         self.fehler: list[str] = []
+        self.letzter_stop: str | None = None
 
     @property
     def neu(self) -> float:
@@ -113,17 +131,35 @@ class Budget:
         if grob > self.rest:
             self.fehler.append(f"{zweck}: übersprungen (Rest {self.rest:.3f} USD reicht nicht)")
             return None
-        try:
-            r = requests.post("https://api.anthropic.com/v1/messages", timeout=timeout,
-                              headers={"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
-                                       "content-type": "application/json"},
-                              json={"model": self.modell, "max_tokens": max_tokens, "system": system or SYSTEM,
-                                    "messages": [{"role": "user", "content": prompt}]})
-        except Exception as e:  # noqa: BLE001
-            self.fehler.append(f"{zweck}: {type(e).__name__}")
-            return None
+        import time as _time
+
+        r, versuche = None, 3
+        for i in range(versuche):                       # Update 31: kurze Wiederholung bei Überlastung/Netzfehlern
+            try:
+                r = requests.post("https://api.anthropic.com/v1/messages", timeout=timeout,
+                                  headers={"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
+                                           "content-type": "application/json"},
+                                  json={"model": self.modell, "max_tokens": max_tokens, "system": system or SYSTEM,
+                                        "messages": [{"role": "user", "content": prompt}]})
+            except requests.Timeout:
+                self.fehler.append(f"{zweck}: keine Antwort innert {timeout} s")
+                return None
+            except Exception as e:  # noqa: BLE001
+                if i + 1 < versuche:
+                    _time.sleep(3 * (i + 1))
+                    continue
+                self.fehler.append(f"{zweck}: {type(e).__name__}")
+                return None
+            if r.status_code in (429, 500, 502, 503, 504, 529) and i + 1 < versuche:
+                try:
+                    warte = float(r.headers.get("retry-after") or 0)
+                except ValueError:
+                    warte = 0
+                _time.sleep(min(max(warte, 5 * (i + 1)), 30))
+                continue
+            break
         if r.status_code != 200:
-            self.fehler.append(f"{zweck}: HTTP {r.status_code}")
+            self.fehler.append(f"{zweck}: {api_fehlertext(r)}")
             return None
         j = r.json()
         u = j.get("usage") or {}
@@ -134,6 +170,7 @@ class Budget:
         p[1] += inp
         p[2] += out
         p[3] += kosten(self.modell, inp, out)
+        self.letzter_stop = j.get("stop_reason")
         return "".join(b.get("text", "") for b in j.get("content", []))
 
     def zeilen(self, person: str = "KI-Lauf") -> list[dict]:

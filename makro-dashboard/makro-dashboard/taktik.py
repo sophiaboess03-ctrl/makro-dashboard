@@ -468,6 +468,13 @@ def seite_taktik(ctx, bond: dict):
             st.caption("Keine aktiven Signale.")
 
     # Verlauf
+    try:                                   # Update 31: Abgleich mit dem Simulationsportfolio FHGR (nur aus dem Zwischenspeicher)
+        import simulation_seite as SIMS
+
+        SIMS.taktik_box(ctx, dict(werte, sektoren=(t or {}).get("sektoren") or {}), m["name"], gespeichert=bool(t))
+    except Exception:  # noqa: BLE001
+        pass
+
     tab = ctx.tabellen.get("taktik")
     if tab is not None and not tab.empty:
         v = tab.sort_values("zeit", ascending=False)

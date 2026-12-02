@@ -1,4 +1,5 @@
-"""Seite «Simulation (Dozent)»: offizielle Zahlen der Dozenten-App über die Lese-Schnittstelle (Update 30).
+"""Seite «Simulationsportfolio FHGR»: offizielle Zahlen der Dozenten-App über die Lese-Schnittstelle (Update 30, neu
+gestaltet in Update 31: Kennzahlen, Handlungsbedarf, Taktik-Abgleich, Startkurse übernehmen, KI-Analyse).
 
 Einrichtung: in den Streamlit-Secrets einen eigenen Abschnitt anlegen (am Schluss, nach allen anderen Einträgen):
 
@@ -17,13 +18,19 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import uuid
+
 import cashzins as CZ
 import dozent
 import portfolio as PF
 import sektoren as SK
 import simulation_api as S
 from makro import config as C
+from makro import logic as L
 from makro import ui
+from storage import jetzt
+
+NAME = "Simulationsportfolio FHGR"
 
 CACHE_SEK = 300          # Antworten 5 Minuten zwischenspeichern (API erlaubt 60 Abrufe/Minute)
 NEU_LADEN_SEK = 60       # «Neu laden» höchstens einmal pro Minute
@@ -176,9 +183,54 @@ Er läuft am Ablaufdatum ab und kann vom Dozenten widerrufen werden – dann hie
 # ---------------------------------------------------------------------------
 # Seite
 # ---------------------------------------------------------------------------
-def seite(ctx):
-    ui.seitenkopf("Simulation (Dozent)", "Offizielle Zahlen eures Teams aus der Dozenten-App (Lese-Schnittstelle): Vermögen, "
-                  "Positionen, Allokation, Performance gegenüber der Benchmark – und der Abgleich mit unserem eigenen Tracker.")
+def sim_bestand(abrufen: bool = False) -> dict | None:
+    """Simulationsportfolio als Bestand: dict(pi, b, total, cash, datum, team). abrufen=False: nur aus dem Zwischenspeicher
+    (kein Netzwerk), abrufen=True: notfalls laden. None ohne Schlüssel oder ohne Portfolio-Daten."""
+    basis, key = konfiguration()
+    if not key:
+        return None
+    if abrufen:
+        try:
+            erg = daten()
+        except Exception:  # noqa: BLE001
+            erg = None
+    else:
+        alt = _SPEICHER.get((basis, S.hashlib_sig(key)))
+        erg = alt[1] if alt else None
+    if not erg:
+        return None
+    return _sim_aus(erg)
+
+
+def _sim_aus(erg: dict) -> dict | None:
+    ant = erg["antworten"]
+    p = (ant.get("portfolio") or {}).get("daten")
+    if p is None:
+        return None
+    merk = erg.setdefault("_sim", {})
+    if "wert" in merk:
+        return merk["wert"]
+    try:
+        pi = S.portfolio_info(p)
+        tab = st.session_state.get("_sim_tx_sektoren") or {}
+        b = S.bestand_df(pi, None, sektor_ersatz=tab)
+        team = S.team_info((ant.get("team") or {}).get("daten"))
+        total = pi.get("total")
+        wert = dict(pi=pi, b=b, total=total, cash=pi.get("cash"), datum=pi.get("datum"), team=team) if total else None
+    except Exception:  # noqa: BLE001
+        wert = None
+    merk["wert"] = wert
+    return wert
+
+
+def seite(ctx, fred: dict | None = None, lade_kurse=None):
+    ui.seitenkopf(NAME, "Unser offizielles Portfolio in der Simulation der FHGR (Dozenten-App): die wichtigsten Zahlen, wo "
+                  "Handlungsbedarf besteht und wie es zu unserer Taktik, Sektorallokation und dem IPS passt.")
+    try:                                   # Sektoren aus unseren Buchungen als Ersatz, falls die Dozenten-App keine liefert
+        tx = PF.transaktionen(ctx.tabellen.get("transaktionen"))
+        st.session_state["_sim_tx_sektoren"] = {str(t).upper().replace(".", "-"): s_ for t, s_ in zip(tx["ticker"], tx["sektor"]) if s_}
+    except Exception:  # noqa: BLE001
+        pass
     erg = daten()
     if erg is None:
         anleitung()
@@ -186,10 +238,6 @@ def seite(ctx):
     ant = erg["antworten"]
     fehler = {p: a for p, a in ant.items() if a["fehler"]}
     veraltet = {p: a for p, a in ant.items() if a.get("veraltet")}
-    if veraltet:
-        st.info("Neu laden ging nicht für: " + " · ".join(
-            f"{S.ENDPUNKTE[p]} (gezeigt: Stand {datetime.fromtimestamp(a['zeit']).strftime('%H:%M') if a.get('zeit') else 'früher'})"
-            for p, a in veraltet.items()) + f". Grund: {next(iter(veraltet.values()))['veraltet']}", icon=":material/hourglass_top:")
     k1, k2 = st.columns([5, 1])
     with k1:
         ok = len(ant) - len(fehler)
@@ -197,6 +245,8 @@ def seite(ctx):
                    f"(«heute» = letzter abgeschlossener Handelstag) · automatisch neu alle {CACHE_SEK // 60} Minuten")
     with k2:
         _neu_laden_knopf()
+    if veraltet:
+        st.caption("Neu laden ging nicht für " + ", ".join(S.ENDPUNKTE[p] for p in veraltet) + " – gezeigt wird der letzte Stand.")
     if fehler:
         erste = next(iter(fehler.values()))
         if len(fehler) == len(ant):
@@ -207,11 +257,8 @@ def seite(ctx):
         gruppen = {}
         for p, a in fehler.items():
             gruppen.setdefault(a["fehler"], []).append(S.ENDPUNKTE[p])
-        txt = " · ".join(f"{', '.join(n)}: {f}" for f, n in gruppen.items())
-        if any(a.get("status") == -1 for a in fehler.values()):
-            txt += (" Die Dozenten-App ist erreichbar (andere Bereiche kamen an), braucht für diese Bereiche aber zu lange – "
-                    "meist ist sie kurz überlastet oder startet gerade. In ein paar Minuten «Neu laden».")
-        st.warning("Nicht alle Bereiche geladen. " + txt, icon=":material/warning:")
+        st.warning("Nicht alle Bereiche geladen. " + " · ".join(f"{', '.join(n)}: {f}" for f, n in gruppen.items()),
+                   icon=":material/warning:")
 
     g = lambda p: ant.get(p, {}).get("daten")  # noqa: E731
 
@@ -222,15 +269,23 @@ def seite(ctx):
             return leer
     team = sicher(lambda: S.team_info(g("team")), {})
     pi = sicher(lambda: S.portfolio_info(g("portfolio")), None) if g("portfolio") is not None else None
+    sim = sicher(lambda: _sim_aus(erg), None)
     perf_lang = sicher(lambda: S.renditen_lang(g("performance")), pd.DataFrame()) if g("performance") is not None else pd.DataFrame()
     perf_pf = sicher(lambda: S.renditen_breit(perf_lang, "Portfolio"), pd.DataFrame()) if len(perf_lang) else pd.DataFrame()
     sicher(lambda: _kopf(team, pi, perf_pf), None)
 
-    reiter = st.tabs(["Übersicht", "Positionen", "Sektoren", "Performance", "Abgleich mit unserem Tracker",
+    hb = sicher(lambda: handlungsbedarf(ctx, sim, g("allokation")), {"liste": [], "fehler": "nicht auswertbar"})
+    _zeige_handlungsbedarf(hb)
+    if sim is not None:
+        sicher(lambda: _auf_einen_blick(ctx, sim), None)
+
+    reiter = st.tabs(["Positionen", "Taktik-Abgleich", "Sektoren", "Performance", "Abgleich & Startkurse", "KI-Analyse",
                       "IPS & Erwartungen", "Benchmark", "Rohdaten"])
-    inhalte = [lambda: _tab_uebersicht(ctx, team, pi, g("allokation")), lambda: _tab_positionen(pi),
-               lambda: _tab_sektoren(ctx, g("sektoren"), g("allokation"), pi), lambda: _tab_performance(perf_lang, g("performance")),
-               lambda: _tab_abgleich(ctx, pi, team), lambda: _tab_ips_erwartungen(ctx, g("ips"), g("erwartungen")),
+    inhalte = [lambda: _tab_positionen(pi), lambda: _tab_taktik(ctx, sim, team, g("allokation")),
+               lambda: _tab_sektoren_neu(ctx, sim, g("sektoren"), g("allokation"), pi),
+               lambda: _tab_performance(perf_lang, g("performance")),
+               lambda: _tab_abgleich_start(ctx, pi, team, g("performance")),
+               lambda: _tab_ki(ctx, fred, lade_kurse), lambda: _tab_ips_erwartungen(ctx, g("ips"), g("erwartungen")),
                lambda: _tab_benchmark(ctx, g("benchmark")), lambda: _tab_rohdaten(erg)]
     for r, f in zip(reiter, inhalte):
         with r:
@@ -239,6 +294,155 @@ def seite(ctx):
             except Exception as e:  # noqa: BLE001 – unbekanntes Antwortformat darf die Seite nicht blockieren
                 st.warning(f"Dieser Bereich konnte nicht ausgewertet werden ({type(e).__name__}: {str(e)[:160]}). "
                            "Die Originalantwort steht unter «Rohdaten».", icon=":material/warning:")
+
+
+# ---------------------------------------------------------------------------
+# Handlungsbedarf (gleiche Regeln wie das Monitoring → gleiche Fälle und E-Mails)
+# ---------------------------------------------------------------------------
+def _lage_sim(ctx, sim: dict) -> dict:
+    return dict(tabellen=ctx.tabellen, fred=ctx.fred, kurse={}, ips=ctx.ips, alloc=ctx.alloc, sek_index=ctx.sek_index,
+                sp500={}, b=sim["b"], total=float(sim["total"]), cash=float(sim["cash"] or 0.0), hat_tx=True, fehler=[])
+
+
+def handlungsbedarf(ctx, sim: dict | None, allok) -> dict:
+    """Alle Punkte mit Handlungsbedarf: Einhaltungsregeln des Monitorings auf das Simulationsportfolio angewendet
+    (IPS-Bänder, Taktik, Duration, Titel-Maximum, Sektoren …), dazu Taktik in der Dozenten-App ≠ Dashboard und
+    Abweichungen unseres Trackers."""
+    import monitoring as M
+
+    liste = []
+    if sim is not None:
+        s = M.schwellen(ctx.tabellen.get("einstellungen"))
+        for x in M.signale_einhaltung(_lage_sim(ctx, sim), s, set()):
+            liste.append(dict(stufe=x["stufe"], titel=x["titel"], text=x["text"], bereich=x["bereich"], hinweis=x.get("hinweis", "")))
+    # Taktik in der Dozenten-App gegen die Taktik im Dashboard
+    if allok is not None:
+        kl = S.gewichte_breit(S.gewichte_lang(allok), "klasse")
+        for k, key in (("Aktien", "aktien"), ("Treasuries", "anleihen"), ("Cash", "cash")):
+            if "Ziel" in kl.columns and k in kl.index and pd.notna(kl.loc[k, "Ziel"]) and (ctx.alloc or {}).get(key) is not None:
+                d = float(kl.loc[k, "Ziel"]) - float(ctx.alloc[key])
+                if abs(d) >= 0.05:
+                    liste.append(dict(stufe="Prüfen", titel=f"Taktik in der Dozenten-App: {k} {_pct(kl.loc[k, 'Ziel'])} statt "
+                                      f"{_pct(ctx.alloc[key])}", text=f"Abweichung {_pp(d)} gegenüber der Taktik im Dashboard.",
+                                      bereich="Allokation", hinweis="Prüfen, ob die Abgabe in der Dozenten-App dem Team-Beschluss "
+                                      "entspricht, und eine der beiden Seiten anpassen."))
+    # unser Tracker
+    if sim is not None:
+        try:
+            eb = eigener_bestand(ctx)
+            if eb["n_tx"]:
+                ab = S.abgleich(sim["pi"]["positionen"], eb["positionen"])
+                n = int(ab["Status"].isin(["Abweichung", "Nur Dozenten-App", "Nur unser Tracker"]).sum()) if len(ab) else 0
+                if n:
+                    liste.append(dict(stufe="Prüfen", titel=f"Unser Tracker weicht bei {n} Titel{'n' if n > 1 else ''} ab",
+                                      text="Stückzahlen auf der Seite «Portfolio» stimmen nicht mit der Dozenten-App überein.",
+                                      bereich="Allokation", hinweis="Reiter «Abgleich & Startkurse»."))
+        except Exception:  # noqa: BLE001
+            pass
+    rang = {"Handeln": 0, "Prüfen": 1, "Info": 2}
+    liste.sort(key=lambda x: (rang.get(x["stufe"], 3), x["bereich"], x["titel"]))
+    return dict(liste=liste, fehler=None if sim is not None else "Portfolio-Daten fehlen")
+
+
+FARBE_STUFE = {"Handeln": "#B93A32", "Prüfen": "#B7791F", "Info": "#1F4E8C"}
+
+
+def _zeige_handlungsbedarf(hb: dict):
+    import html as _h
+
+    liste = hb["liste"]
+    n = {k: sum(x["stufe"] == k for x in liste) for k in ("Handeln", "Prüfen", "Info")}
+    kopf = " · ".join(f"<span style='color:{FARBE_STUFE[k]};font-weight:700'>{v} × {k}</span>" for k, v in n.items() if v)
+    st.markdown(f"#### Handlungsbedarf {('&nbsp;&nbsp;' + kopf) if kopf else ''}", unsafe_allow_html=True)
+    if hb.get("fehler") and not liste:
+        st.info("Handlungsbedarf kann erst geprüft werden, wenn das Portfolio der Dozenten-App geladen ist.", icon=":material/info:")
+        return
+    if not liste:
+        st.success("Kein Handlungsbedarf: Anlageklassen, Sektoren, Titel-Maximum und IPS-Grenzen sind eingehalten, und unser "
+                   "Tracker stimmt mit der Dozenten-App überein.", icon=":material/check_circle:")
+        return
+    zeigen = [x for x in liste if x["stufe"] != "Info"]
+    karten = []
+    for x in zeigen[:12]:
+        f = FARBE_STUFE.get(x["stufe"], "#556070")
+        karten.append(
+            f"<div style='border-left:4px solid {f};background:{f}0F;border-radius:6px;padding:8px 12px;margin:0 0 8px 0'>"
+            f"<div style='display:flex;justify-content:space-between;gap:8px'><b>{_h.escape(x['titel'])}</b>"
+            f"<span style='color:{f};font-weight:700;font-size:12px;white-space:nowrap'>{x['stufe']} · {_h.escape(x['bereich'])}</span></div>"
+            f"<div style='font-size:13px;color:#3d4757;margin-top:2px'>{_h.escape(x['text'])}</div>"
+            + (f"<div style='font-size:12px;color:#6B7685;margin-top:2px'>→ {_h.escape(x['hinweis'])}</div>" if x.get("hinweis") else "")
+            + "</div>")
+    c1, c2 = st.columns(2)
+    mitte = (len(karten) + 1) // 2
+    c1.markdown("".join(karten[:mitte]), unsafe_allow_html=True)
+    c2.markdown("".join(karten[mitte:]), unsafe_allow_html=True)
+    rest = len(zeigen) - 12
+    if rest > 0 or n["Info"]:
+        with st.expander(f"Alle Punkte ({len(liste)})"):
+            st.dataframe(pd.DataFrame([{"Stufe": x["stufe"], "Bereich": x["bereich"], "Punkt": x["titel"], "Details": x["text"]}
+                                       for x in liste]), hide_index=True, width="stretch")
+    st.caption("Gleiche Regeln und Schwellen wie das Monitoring (Seite «Monitoring» → Schwellen). Mit dem GitHub-Secret "
+               "«SIM_API_KEY» kommen diese Punkte auch per E-Mail: «Handeln» sofort, «Prüfen» im Tagesreport.")
+
+
+def _ist_klassen(sim: dict) -> dict:
+    b, t = sim["b"], float(sim["total"])
+    return {"aktien": float(b.loc[b["klasse"] == "Aktie", "wert"].sum()) / t * 100,
+            "anleihen": float(b.loc[b["klasse"] == "Treasury", "wert"].sum()) / t * 100,
+            "cash": float(sim["cash"] or 0.0) / t * 100}
+
+
+def _duration(sim: dict) -> float | None:
+    t = sim["b"][(sim["b"]["klasse"] == "Treasury") & sim["b"]["duration"].notna()]
+    return float((t["duration"] * t["wert"]).sum() / t["wert"].sum()) if len(t) and t["wert"].sum() else None
+
+
+def _auf_einen_blick(ctx, sim: dict):
+    ist, ips, alloc = _ist_klassen(sim), ctx.ips, ctx.alloc
+    c1, c2 = st.columns([1, 1.25])
+    with c1:
+        st.markdown("##### Anlageklassen: Ist, Taktik, IPS-Band")
+        namen = [("aktien", "Aktien"), ("anleihen", "Treasuries"), ("cash", "Cash")]
+        y = [n for _, n in namen][::-1]
+        fig = go.Figure()
+        lo = [ips.get(f"{k}_min", 0) for k, _ in namen][::-1]
+        hi = [ips.get(f"{k}_max", 100) for k, _ in namen][::-1]
+        fig.add_trace(go.Bar(y=y, x=[h - l for l, h in zip(lo, hi)], base=lo, orientation="h", name="IPS-Band",
+                             marker=dict(color="#C9D6E8"), width=0.7, hovertemplate="IPS %{base:.0f}–%{x:.0f} %<extra></extra>"))
+        werte = [ist[k] for k, _ in namen][::-1]
+        fig.add_trace(go.Bar(y=y, x=werte, orientation="h", name="Ist", marker=dict(color="#14325C"), width=0.32,
+                             text=[f"{ui.de(v, 1)} %" for v in werte], textposition="outside",
+                             hovertemplate="Ist %{x:.2f} %<extra></extra>"))
+        tak = [float(alloc.get(k) or 0) for k, _ in namen][::-1]
+        fig.add_trace(go.Scatter(y=y, x=tak, mode="markers", name="Taktik", marker=dict(symbol="line-ns", size=26,
+                                 line=dict(width=3, color="#B7791F")), hovertemplate="Taktik %{x:.2f} %<extra></extra>"))
+        fig.update_layout(barmode="overlay", height=230, margin=dict(l=8, r=30, t=8, b=8), xaxis=dict(range=[0, 100], ticksuffix=" %"),
+                          legend=dict(orientation="h", y=-0.2), bargap=0.25)
+        ui.zeige(fig)
+        dur, d_t = _duration(sim), alloc.get("duration")
+        st.caption(f"Duration der Treasuries {ui.de(dur, 2) + ' J.' if dur is not None else '– (Kupon/Fälligkeit nicht erkannt)'}"
+                   f" · Taktik {ui.de(d_t, 1) if d_t is not None else '–'} J. · IPS {ui.de(ips.get('duration_min'), 0)}–"
+                   f"{ui.de(ips.get('duration_max'), 0)} J.")
+    with c2:
+        st.markdown("##### Sektoren: Ist − Ziel (Pp. des Aktienteils)")
+        a = sim["b"][sim["b"]["klasse"] == "Aktie"]
+        sa = SK.lade_allokation(ctx.tabellen.get("sektor_allokation"))["sektoren"]
+        p = SK.pruefe_portfolio(a[["ticker", "name", "sektor", "wert"]], float(sim["total"]), sa, ctx.sek_index["gewichte"],
+                                float(alloc["aktien"]))
+        d = p["sektoren"]
+        x = [z["_diff"] if z["_diff"] is not None and not pd.isna(z["_diff"]) else z["_ist"] - z["_index"] for _, z in d.iterrows()]
+        farben = [ui.FARBE.get(z["_stufe"], "#6B7685") for _, z in d.iterrows()]
+        fig = go.Figure(go.Bar(y=d["Sektor"][::-1], x=x[::-1], orientation="h", marker=dict(color=farben[::-1]),
+                               text=[f"{ui.de(v, 2, True)}" for v in x][::-1], textposition="outside",
+                               customdata=list(zip(d["Ist"], d["Ziel"], d["Index"]))[::-1],
+                               hovertemplate="%{y}: Ist %{customdata[0]} · Ziel %{customdata[1]} · Index %{customdata[2]}<extra></extra>"))
+        m = max([abs(v) for v in x] + [1.2])
+        fig.add_vrect(x0=-0.5, x1=0.5, fillcolor="#2F855A", opacity=0.08, line_width=0)
+        fig.update_layout(height=330, margin=dict(l=8, r=30, t=8, b=8), xaxis=dict(range=[-m * 1.3, m * 1.3], ticksuffix=" Pp.",
+                          zeroline=True, zerolinecolor="#556070"), showlegend=False)
+        ui.zeige(fig)
+        st.caption(f"Grün = innerhalb ±0,5 Pp., gelb bis ±1 Pp., rot darüber · {p['n'][L.GRUEN]}/11 Sektoren eingehalten · "
+                   f"Aktienquote {ui.de(p['quote'], 2)} % (Taktik {ui.de(alloc['aktien'], 2)} %)")
 
 
 def _kopf(team: dict, pi: dict | None, perf: pd.DataFrame):
@@ -265,6 +469,289 @@ def _kopf(team: dict, pi: dict | None, perf: pd.DataFrame):
         items.append(("Positionen", str(pi["anzahl"]), f"Tagesänderung {_usd(pi['tag_usd'])}" if pi.get("tag_usd") is not None else ""))
     if items:
         ui.kopf_kpis(items[:6])
+
+
+# ---------------------------------------------------------------------------
+# Reiter: Taktik-Abgleich, Sektoren, Abgleich & Startkurse, KI-Analyse
+# ---------------------------------------------------------------------------
+def _ampel(stufe: str) -> str:
+    return f"● {stufe}"
+
+
+def _tab_taktik(ctx, sim: dict | None, team: dict, allok):
+    if sim is None:
+        st.info("Erst mit den Portfolio-Daten der Dozenten-App verfügbar.")
+        return
+    import monitoring as M
+
+    s = M.schwellen(ctx.tabellen.get("einstellungen"))
+    ist, ips, alloc, total = _ist_klassen(sim), ctx.ips, ctx.alloc, float(sim["total"])
+    tol_ips = ips.get("rebal_toleranz", 5.0)
+    kl_app = pd.DataFrame()
+    if allok is not None:
+        kl_app = S.gewichte_breit(S.gewichte_lang(allok), "klasse")
+    st.markdown("##### Anlageklassen")
+    if alloc.get("quelle") != "Team":
+        st.caption("Hinweis: Die Taktik im Dashboard ist noch nicht vom Team beschlossen (Seite «Taktik») – verglichen wird mit dem "
+                   "aktuellen Entwurf; das Monitoring meldet Taktik-Abweichungen erst nach dem Beschluss.")
+    zeilen = []
+    for k, name, k_app in (("aktien", "Aktien", "Aktien"), ("anleihen", "Treasuries", "Treasuries"), ("cash", "Cash", "Cash")):
+        soll, w = float(alloc.get(k) or 0), ist[k]
+        lo, hi = ips.get(f"{k}_min"), ips.get(f"{k}_max")
+        d = w - soll
+        if lo is not None and hi is not None and not lo - 1e-6 <= w <= hi + 1e-6:
+            stufe, txt = L.ROT, "ausserhalb IPS"
+        elif abs(d) >= tol_ips:
+            stufe, txt = L.ROT, "Rebalancing laut IPS"
+        elif abs(d) >= s["taktik_tol"]:
+            stufe, txt = L.GELB, "prüfen"
+        else:
+            stufe, txt = L.GRUEN, "ok"
+        app_z = kl_app.loc[k_app, "Ziel"] if "Ziel" in kl_app.columns and k_app in kl_app.index else None
+        zeilen.append({"Klasse": name, "Ist": _pct(w), "Taktik (Dashboard)": _pct(soll), "Ist − Taktik": _pp(d),
+                       "Betrag bis zur Taktik": f"{ui.de(-d / 100 * total, 0, True)} USD",
+                       "IPS-Band": f"{ui.de(lo, 0)}–{ui.de(hi, 0)} %" if lo is not None else "–",
+                       "Taktik in der Dozenten-App": _pct(app_z) if app_z is not None and pd.notna(app_z) else "–",
+                       "Prüfung": f"{_ampel(stufe)} {txt}"})
+    df = pd.DataFrame(zeilen)
+    st.dataframe(df.style.map(lambda v: f"color:{ui.FARBE[L.ROT]};font-weight:600" if L.ROT in str(v) else
+                              f"color:{ui.FARBE[L.GELB]};font-weight:600" if L.GELB in str(v) else
+                              f"color:{ui.FARBE[L.GRUEN]}" if L.GRUEN in str(v) else "", subset=["Prüfung"])
+                 .map(_farbe_wert, subset=["Ist − Taktik"]), hide_index=True, width="stretch")
+    st.caption(f"Prüfen ab ±{ui.de(s['taktik_tol'], 1)} Pp. Abweichung, Rebalancing laut IPS ab ±{ui.de(tol_ips, 1)} Pp. "
+               "«Betrag bis zur Taktik»: + kaufen, − verkaufen.")
+    c1, c2, c3 = st.columns(3)
+    dur = _duration(sim)
+    c1.metric("Duration Treasuries", f"{ui.de(dur, 2)} J." if dur is not None else "–",
+              f"Taktik {ui.de(alloc.get('duration'), 1)} J. · IPS {ui.de(ips.get('duration_min'), 0)}–{ui.de(ips.get('duration_max'), 0)} J.",
+              delta_color="off")
+    a = sim["b"][sim["b"]["klasse"] == "Aktie"]
+    nmin = ips.get("aktien_anzahl_min")
+    c2.metric("Anzahl Aktien", len(a), f"IPS mindestens {ui.de(nmin, 0)}" if nmin else None, delta_color="off")
+    tmax = ips.get("titel_max")
+    gr = (a["wert"] / total * 100).max() if len(a) else None
+    c3.metric("Grösster Titel", f"{ui.de(gr, 2)} %" if gr is not None else "–",
+              (a.loc[a["wert"].idxmax(), "ticker"] + (f" · IPS-Maximum {ui.de(tmax, 1)} %" if tmax else " · IPS-Maximum noch offen"))
+              if len(a) else None, delta_color="off")
+    if len(a):
+        with st.expander("Grösste Titel (Anteil am Gesamtvermögen)"):
+            top = a.assign(g=a["wert"] / total * 100).sort_values("g", ascending=False).head(15)
+            st.dataframe(pd.DataFrame({"Ticker": top["ticker"], "Name": top["name"], "Sektor": top["sektor"],
+                                       "% Gesamt": top["g"].map(lambda x: ui.de(x, 3)),
+                                       "Über Maximum": ["ja" if tmax and g > tmax else "" for g in top["g"]]}),
+                         hide_index=True, width="stretch")
+    st.markdown("##### Sektoren gegen unsere Sektorallokation")
+    st.caption("Ausführlich im Reiter «Sektoren». Die Taktik-Seite zeigt die Ziele, die hier geprüft werden.")
+
+
+def taktik_box(ctx, taktik: dict, monat: str, gespeichert: bool = True):
+    """Auf der Seite «Taktik»: Ist des Simulationsportfolios gegen die Taktik (Klassen und Sektoren in % des Vermögens) und
+    gegen die in der Dozenten-App hinterlegte Taktik. Lädt nichts neu (nur Zwischenspeicher)."""
+    sim = sim_bestand(abrufen=False)
+    if sim is None:
+        if konfiguration()[1]:
+            st.caption(f"Abgleich mit dem {NAME}: erst nach dem Öffnen der Seite «{NAME}» verfügbar.")
+        return
+    basis, key = konfiguration()
+    alt = _SPEICHER.get((basis, S.hashlib_sig(key)))
+    allok = (alt[1]["antworten"].get("allokation") or {}).get("daten") if alt else None
+    lang = S.gewichte_lang(allok) if allok is not None else pd.DataFrame(columns=["art"])
+    app_k = S.gewichte_breit(lang, "klasse") if len(lang) else pd.DataFrame()
+    app_s = S.gewichte_breit(lang, "sektor") if len(lang) else pd.DataFrame()
+    ist, total = _ist_klassen(sim), float(sim["total"])
+    a = sim["b"][sim["b"]["klasse"] == "Aktie"]
+    ist_s = (a.groupby("sektor")["wert"].sum() / total * 100).to_dict() if len(a) else {}
+    zeilen = []
+    for k, name in (("aktien", "Aktien"), ("anleihen", "Treasuries"), ("cash", "Cash")):
+        z = taktik.get(k)
+        app = app_k.loc[name, "Ziel"] if "Ziel" in app_k.columns and name in app_k.index else None
+        zeilen.append(dict(Bereich=name, Taktik=z, App=app, Ist=ist[k]))
+    for s_ in C.SEKTOREN:
+        z = (taktik.get("sektoren") or {}).get(s_)
+        app = app_s.loc[s_, "Ziel"] if "Ziel" in app_s.columns and s_ in app_s.index else None
+        zeilen.append(dict(Bereich=f"  {s_}", Taktik=z, App=app, Ist=ist_s.get(s_, 0.0)))
+    d = pd.DataFrame(zeilen)
+    with st.expander(f"Abgleich mit dem {NAME} (Ist laut Dozenten-App, Stand {sim.get('datum') or '–'})",
+                     icon=":material/verified:", expanded=True):
+        if not gespeichert:
+            st.caption(f"Für {monat} ist noch keine Taktik gespeichert – verglichen wird mit den Eingaben oben (Sektoren erst nach dem Speichern).")
+        anz = pd.DataFrame({"Klasse / Sektor": d["Bereich"],
+                            f"Taktik {monat} (Dashboard)": d["Taktik"].map(lambda x: "–" if x is None or pd.isna(x) else ui.de(x, 3)),
+                            "Taktik in der Dozenten-App": d["App"].map(lambda x: "–" if x is None or pd.isna(x) else ui.de(x, 3)),
+                            f"Ist {NAME}": d["Ist"].map(lambda x: ui.de(x, 3)),
+                            "Ist − Taktik": [_pp(i - t_) if t_ is not None and pd.notna(t_) else "–" for i, t_ in zip(d["Ist"], d["Taktik"])]})
+        st.dataframe(anz.style.map(_farbe_wert, subset=["Ist − Taktik"]), hide_index=True, width="stretch", height=38 + 35 * len(anz))
+        st.caption("Alle Werte in % des Gesamtvermögens (wie in der Dozenten-App). Details, Handlungsbedarf und E-Mails: Seite "
+                   f"«{NAME}».")
+
+
+def _tab_sektoren_neu(ctx, sim: dict | None, sek, allok, pi):
+    if sim is not None:
+        a = sim["b"][sim["b"]["klasse"] == "Aktie"]
+        SK.zeige_pruefung(ctx, a[["ticker", "name", "sektor", "wert"]], float(sim["total"]),
+                          titel=f"Sektoren: {NAME} gegen unsere Sektorallokation", key="sim")
+    else:
+        st.info("Erst mit den Portfolio-Daten der Dozenten-App verfügbar.")
+    with st.expander("Angaben der Dozenten-App je Sektor (Ist/Ziel, Benchmark, Titel)"):
+        _tab_sektoren(ctx, sek, allok, pi)
+
+
+def _tab_ki(ctx, fred, lade_kurse):
+    import ki_portfolio as KP
+
+    if lade_kurse is None:
+        st.info("KI-Analyse ist hier nicht verfügbar.")
+        return
+    KP.bereich_portfolio(ctx, fred if fred is not None else ctx.fred, lade_kurse, fest=KP.SIM)
+
+
+def _tab_abgleich_start(ctx, pi, team, perf):
+    _tab_abgleich(ctx, pi, team)
+    if pi:
+        st.divider()
+        _startkurse(ctx, pi, team, perf)
+
+
+def _roh_tx(ctx) -> pd.DataFrame:
+    roh = ctx.tabellen.get("transaktionen")
+    if roh is None or roh.empty:
+        return pd.DataFrame()
+    return roh.sort_values("zeit").drop_duplicates("id", keep="last").set_index("id", drop=False)
+
+
+def _leer(v):
+    return "" if v is None or (isinstance(v, float) and pd.isna(v)) or str(v) in ("nan", "NaT", "None") else v
+
+
+def _startkurse(ctx, pi: dict, team: dict, perf):
+    st.markdown("#### Startkurse und Bestand aus der Dozenten-App übernehmen")
+    st.caption("Damit unser Tracker (Seite «Portfolio») mit denselben Zahlen rechnet wie die Simulation: die Kaufkurse unserer "
+               "Startkäufe werden auf die Startkurse der Dozenten-App gesetzt, fehlende Positionen und abweichende Stückzahlen "
+               "lassen sich nachbuchen. Jede Änderung ist eine neue Version der Transaktion (der alte Kurs steht in der Notiz).")
+    sk = S.startkurse(pi, perf)
+    if not sk["startkurs"].notna().any():
+        st.warning("Die Dozenten-App liefert keinen Einstandskurs, und aus «Performance» liess sich keiner zurückrechnen. "
+                   "Bitte unter «Rohdaten» die JSON herunterladen und an Claude geben – dann wird das Feld zugeordnet.",
+                   icon=":material/warning:")
+        return
+    quellen = sorted(set(sk.loc[sk["startkurs"].notna(), "quelle"]))
+    st.caption("Herkunft der Startkurse: " + " · ".join(quellen))
+    api = {S.titel_schluessel(r["klasse"], r["ticker"], r["name"], r["isin"]): r for _, r in sk.iterrows()}
+    tx = PF.transaktionen(ctx.tabellen.get("transaktionen"))
+    start = pd.Timestamp(str(team.get("start"))[:10]) if team.get("start") else (tx["datum"].min() if len(tx) else None)
+
+    # 1) Kaufkurse angleichen
+    st.markdown("##### 1 · Kaufkurse auf die Startkurse setzen")
+    if not len(tx):
+        st.info("Noch keine Transaktionen in unserem Tracker – zuerst den Bestand buchen (Abschnitt 2).")
+    else:
+        nur_start = st.toggle(f"Nur Käufe bis {start:%d.%m.%Y} + 3 Tage (Startkäufe)" if start is not None else "Nur Startkäufe",
+                              value=True, key="sim_nur_start")
+        k = tx[tx["art"].astype(str) == "Kauf"]
+        if nur_start and start is not None:
+            k = k[k["datum"] <= start + pd.Timedelta(days=3)]
+        zeilen = []
+        for _, t in k.iterrows():
+            a = api.get(S.titel_schluessel(t["klasse"], t["ticker"], t["name"]))
+            neu = float(a["startkurs"]) if a is not None and pd.notna(a["startkurs"]) else None
+            alt = S.zahl(t["kurs"])
+            diff = (alt / neu - 1) * 100 if neu and alt else None
+            zeilen.append({"übernehmen": bool(neu is not None and diff is not None and abs(diff) >= 0.001), "_id": t["id"],
+                           "Klasse": t["klasse"], "Titel": t["ticker"], "Datum": f"{t['datum']:%d.%m.%Y}" if pd.notna(t["datum"]) else "",
+                           "Stück/Nominal": ui.de(S.zahl(t["menge"]), 0), "Unser Kurs": alt, "Startkurs App": neu,
+                           "Abweichung %": round(diff, 3) if diff is not None else None,
+                           "Quelle": a["quelle"] if a is not None else "Titel nicht in der Dozenten-App"})
+        df = pd.DataFrame(zeilen)
+        if not len(df):
+            st.caption("Keine passenden Käufe.")
+        else:
+            n_abw = int(df["übernehmen"].sum())
+            st.caption(f"{n_abw} von {len(df)} Käufen haben einen anderen Kurs als die Dozenten-App.")
+            ed = st.data_editor(df.drop(columns=["_id"]), hide_index=True, width="stretch", key="sim_sk_ed",
+                                disabled=[c for c in df.columns if c not in ("übernehmen", "_id")],
+                                column_config={"Unser Kurs": st.column_config.NumberColumn(format="%.4f"),
+                                               "Startkurs App": st.column_config.NumberColumn(format="%.4f"),
+                                               "Abweichung %": st.column_config.NumberColumn(format="%.3f")},
+                                height=min(38 + 35 * len(df), 520))
+            wahl = [i for i in range(len(df)) if bool(ed.iloc[i]["übernehmen"]) and pd.notna(df.iloc[i]["Startkurs App"])]
+            if st.button(f"Startkurse übernehmen ({len(wahl)})", type="primary", disabled=ctx.nur_lesen or not wahl,
+                         icon=":material/sync:", key="sim_sk_los"):
+                roh = _roh_tx(ctx)
+                neu_z = []
+                for i in wahl:
+                    tid = df.iloc[i]["_id"]
+                    if tid not in roh.index:
+                        continue
+                    z = {c: _leer(v) for c, v in roh.loc[tid].to_dict().items()}
+                    alt = z.get("kurs")
+                    z.update(zeit=jetzt(), person=ctx.person, kurs=round(float(df.iloc[i]["Startkurs App"]), 4), storniert="",
+                             notiz=(f"{z.get('notiz') or ''} · Kurs an {NAME} angeglichen (vorher {alt})").strip(" ·"))
+                    neu_z.append(z)
+                if neu_z:
+                    ctx.speichern("transaktionen", neu_z, f"{len(neu_z)} Kaufkurs(e) auf die Startkurse der Dozenten-App gesetzt.")
+
+    # 2) Bestand angleichen
+    st.markdown("##### 2 · Fehlende Positionen und Stückzahlen nachbuchen")
+    try:
+        eb = eigener_bestand(ctx)
+        ab = S.abgleich(pi["positionen"], eb["positionen"])
+    except Exception as e:  # noqa: BLE001
+        st.caption(f"Abgleich nicht möglich: {e}")
+        return
+    pos = {S.titel_schluessel(r["klasse"], r["ticker"], r["name"], r["isin"]): r for _, r in pi["positionen"].iterrows()
+           if r["klasse"] in ("Aktie", "Treasury")}
+    zeilen = []
+    for _, z in ab.iterrows():
+        if z["Status"] not in ("Nur Dozenten-App", "Abweichung"):
+            continue
+        k = z["_k"]
+        r = pos.get(k)
+        if r is None:
+            continue
+        def _n(v):
+            return 0.0 if v is None or pd.isna(v) else float(v)
+        diff = _n(z["Stück Dozenten-App"]) - _n(z["Stück unser Tracker"])
+        if abs(diff) < 1e-9 or pd.isna(diff):
+            continue
+        a = api.get(k)
+        kurs = float(a["startkurs"]) if a is not None and pd.notna(a["startkurs"]) else None
+        if r["klasse"] == "Treasury" and S.treasury_kurs_prozent(r) is None:
+            kurs = None
+        zeilen.append({"buchen": kurs is not None, "_k": k, "Klasse": r["klasse"], "Titel": z["Titel"],
+                       "Art": "Kauf" if diff > 0 else "Verkauf", "Stück/Nominal": abs(diff), "Kurs (Startkurs)": kurs,
+                       "Sektor": r.get("sektor_app") or "", "Grund": z["Status"]})
+    if not zeilen:
+        st.success("Alle Positionen der Dozenten-App sind in unserem Tracker mit derselben Stückzahl gebucht.",
+                   icon=":material/check_circle:")
+        return
+    df2 = pd.DataFrame(zeilen)
+    datum = st.date_input("Buchungsdatum", value=(start or pd.Timestamp.today()).date(), key="sim_bu_datum",
+                          help="Standard: Simulationsstart – dann rechnet unser Tracker ab dem gleichen Tag.")
+    ed2 = st.data_editor(df2.drop(columns=["_k"]), hide_index=True, width="stretch", key="sim_bu_ed",
+                         disabled=["Klasse", "Titel", "Art", "Grund"],
+                         column_config={"Sektor": st.column_config.SelectboxColumn(options=[""] + C.SEKTOREN),
+                                        "Kurs (Startkurs)": st.column_config.NumberColumn(format="%.4f")})
+    wahl = [i for i in range(len(df2)) if bool(ed2.iloc[i]["buchen"]) and pd.notna(ed2.iloc[i]["Kurs (Startkurs)"])]
+    st.caption("Treasuries: Nominal in USD, Kurs in % des Nominals; Kupon und Fälligkeit kommen aus der Bezeichnung der Dozenten-App.")
+    if st.button(f"Buchen ({len(wahl)})", type="primary", disabled=ctx.nur_lesen or not wahl, icon=":material/add_task:",
+                 key="sim_bu_los"):
+        neu_z = []
+        for i in wahl:
+            e, r = ed2.iloc[i], pos[df2.iloc[i]["_k"]]
+            if not (S.zahl(e["Stück/Nominal"]) or 0) > 0:
+                continue
+            tr = r["klasse"] == "Treasury"
+            faell = r.get("faelligkeit")
+            neu_z.append(dict(zeit=jetzt(), person=ctx.person, id=uuid.uuid4().hex[:10], datum=pd.Timestamp(datum).date().isoformat(),
+                              art=e["Art"], klasse=r["klasse"],
+                              ticker=(r["name"] or r["ticker"]) if tr else str(r["ticker"]).upper().replace(".", "-"),
+                              name=(f"{r['name']} – {r['isin']}" if tr and r.get("isin") else (r["name"] or "")),
+                              sektor="" if tr else (e["Sektor"] or ""), menge=float(e["Stück/Nominal"]),
+                              kurs=round(float(e["Kurs (Startkurs)"]), 4),
+                              kupon=r.get("kupon") if tr and r.get("kupon") is not None else "",
+                              faelligkeit=pd.Timestamp(faell).date().isoformat() if tr and faell is not None and pd.notna(faell) else "",
+                              notiz=f"Nachgebucht aus dem {NAME} (Dozenten-App)", storniert=""))
+        ctx.speichern("transaktionen", neu_z, f"{len(neu_z)} Buchung(en) aus dem {NAME} erfasst.")
 
 
 def _klassen_aus_positionen(pi: dict | None) -> dict:
@@ -529,7 +1016,7 @@ def _tab_abgleich(ctx, pi, team):
         st.warning(" · ".join(teile) + ". Mögliche Gründe: fehlende/doppelte Buchung, anderer Ausführungskurs, Zins auf Cash "
                    "(wir rechnen SOFR − 0,5 %), Marchzins oder Kupons der Treasuries anders verbucht.", icon=":material/rule:")
     if len(ab):
-        anz = ab.copy()
+        anz = ab.drop(columns=[c for c in ab.columns if str(c).startswith("_")])
         for col in ("Stück Dozenten-App", "Stück unser Tracker", "Differenz"):
             anz[col] = _zahl_spalte(ab, col, "stk")
         anz["Kurs Dozenten-App"] = _zahl_spalte(ab, "Kurs Dozenten-App", "usd2")
@@ -688,6 +1175,6 @@ def kurzinfo():
         txt = f"**Offiziell (Dozenten-App, {pi.get('datum') or erg['zeit']}):** Gesamtvermögen {_usd(pi.get('total'))} · Cash {_usd(pi.get('cash'))}"
         if r is not None:
             txt += f" · seit Start {_pct(r, 2, True)} (Benchmark {_pct(b, 2, True)})"
-        st.info(txt + " · Details und Abgleich: Seite «Simulation (Dozent)».", icon=":material/verified:")
+        st.info(txt + f" · Details, Handlungsbedarf und Abgleich: Seite «{NAME}».", icon=":material/verified:")
     except Exception:  # noqa: BLE001 – die Kurzinfo darf die Seite nie blockieren
         pass
