@@ -46,6 +46,7 @@ import rebalancing
 import ki
 import sektor_news_seite
 import unternehmen_seite
+import simulation_seite
 from makro import szenarien as SZ
 from makro.fred import FredFehler, lade_serie
 from storage import GoogleTabelleStore, LocalStore, SpeicherFehler
@@ -424,6 +425,7 @@ views.TERMINE_DF, views.TERMINE_INFO = kalender.termine_df(secret("fred_api_key"
 
 
 def _seite_portfolio():
+    simulation_seite.kurzinfo()        # Update 30: offizielle Zahlen der Dozenten-App (nur mit API-Schlüssel)
     portfolio.seite_portfolio(ctx, fred, markt.lade_yahoo, markt_tab)
 
 
@@ -459,6 +461,8 @@ seiten = {
     "Überblick": [st.Page(_doks(_seite_gesamtbild, "gesamtbild"), title="Gesamtbild", icon=M("dashboard"), url_path="gesamtbild", default=True),
                   st.Page(_doks(lambda: ic.seite_ic(ctx, markt_tab, TEAM), "ic"), title="Investment Committee", icon=M("gavel"), url_path="ic"),
                   st.Page(_doks(_seite_portfolio, "portfolio"), title="Portfolio", icon=M("account_balance_wallet"), url_path="portfolio"),
+                  st.Page(_doks(lambda: simulation_seite.seite(ctx), "simulation"), title="Simulation (Dozent)",
+                          icon=M("verified"), url_path="simulation"),
                   st.Page(_doks(lambda: benchmark_vergleich.seite_benchmark(ctx, fred, markt.lade_yahoo), "benchmark"),
                           title="Benchmark-Vergleich", icon=M("compare_arrows"), url_path="benchmark"),
                   st.Page(_doks(lambda: unternehmen_seite.seite_unternehmen(ctx, fred, markt.lade_yahoo), "unternehmen"),
