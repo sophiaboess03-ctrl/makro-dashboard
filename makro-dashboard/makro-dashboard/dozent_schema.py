@@ -45,6 +45,16 @@ IPS_FELDER = {"renditeMin": "rendite_min", "renditeZiel": "rendite_ziel", "aktiv
 UEB_NAME = {1: "tief", 2: "mittel", 3: "hoch"}           # Stufen der Dozenten-App → Namen im Dashboard
 
 
+def ticker(sym) -> str:
+    """Symbol der Dozenten-App → Yahoo-Ticker wie im Tracker: Reuters-Klassen «BFb» → «BF-B», «BRK.B» → «BRK-B»."""
+    import re
+
+    s = str(sym or "").strip()
+    if re.fullmatch(r"[A-Z]{1,5}[a-z]", s):
+        return f"{s[:-1]}-{s[-1].upper()}"
+    return s.upper().replace(".", "-").replace("/", "-")
+
+
 def _z(x) -> float | None:
     try:
         return None if x is None or x == "" else float(x)
@@ -112,7 +122,7 @@ def portfolio_info(p: dict) -> dict:
         if ein is None and betrag is not None and menge:
             ein = betrag / menge * (100 if art == "Treasury" else 1)     # Treasuries: Einstand in % vom Nominal (clean)
         isin = S.isin_aus_symbol(sym) if art == "Treasury" else None
-        z = dict(ticker=sym.upper().replace(".", "-").replace("/", "-") if art == "Aktie" else sym, isin=isin,
+        z = dict(ticker=ticker(sym) if art == "Aktie" else sym, isin=isin,
                  name=r.get("name") or sym, klasse=art, sektor=r.get("sektor") or "", stueck=menge, kurs=_z(r.get("kurs")),
                  wert=_z(r.get("wert")), gewicht=(_z(r.get("wert")) / total * 100) if total and _z(r.get("wert")) is not None else None,
                  einstand=ein, einstand_betrag=betrag, gewinn=_z(r.get("gewinn")),
@@ -175,7 +185,7 @@ def renditen_lang(perf: dict) -> pd.DataFrame:
         elif ebene == "Sektor":
             name = sektor(z.get("segment") or z.get("schluessel")) or z.get("name")
         else:
-            name = str(z.get("symbol") or z.get("name") or "")
+            name = ticker(z.get("symbol")) if z.get("symbol") else str(z.get("name") or "")
         for pk, per in PERIODE.items():
             for sk, seite in SEITE.items():
                 w = _z((z.get(pk) or {}).get(sk))

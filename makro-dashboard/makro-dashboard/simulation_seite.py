@@ -307,9 +307,14 @@ def seite(ctx, fred: dict | None = None, lade_kurse=None):
     if sim is not None:
         sicher(lambda: _auf_einen_blick(ctx, sim), None)
 
-    reiter = st.tabs(["Positionen", "Heatmap", "Titel-Check", "Performance & Kennzahlen", "Taktik-Abgleich", "Sektoren", "Abgleich & Kurse",
-                      "KI-Analyse", "IPS & Erwartungen", "Benchmark", "Rohdaten"])
-    inhalte = [lambda: _tab_positionen(pi), lambda: _tab_heatmap(ctx, fred, lade_kurse, sim), lambda: _tab_titel(ctx, fred, lade_kurse),
+    namen = ["Positionen", "Heatmap", "Titel-Check", "Performance & Kennzahlen", "Taktik-Abgleich", "Sektoren", "Abgleich & Kurse",
+             "KI-Analyse", "IPS & Erwartungen", "Benchmark", "Rohdaten"]
+    try:        # Update 40: nur der gewählte Reiter wird gerechnet (Streamlit ≥ 1.51) → Heatmap und Titel-Check laden automatisch
+        reiter, lazy = st.tabs(namen, key="sim_reiter", on_change="rerun"), True
+    except TypeError:
+        reiter, lazy = st.tabs(namen), False
+    inhalte = [lambda: _tab_positionen(pi), lambda: _tab_heatmap(ctx, fred, lade_kurse, sim, lazy),
+               lambda: _tab_titel(ctx, fred, lade_kurse, lazy),
                lambda: _tab_leistung(ctx, fred, lade_kurse, perf_lang, g("performance")),
                lambda: _tab_taktik(ctx, sim, team, g("allokation")),
                lambda: _tab_sektoren_neu(ctx, sim, g("sektoren"), g("allokation"), pi),
@@ -317,6 +322,8 @@ def seite(ctx, fred: dict | None = None, lade_kurse=None):
                lambda: _tab_ki(ctx, fred, lade_kurse), lambda: _tab_ips_erwartungen(ctx, g("ips"), g("erwartungen")),
                lambda: _tab_benchmark(ctx, g("benchmark")), lambda: _tab_rohdaten(erg)]
     for r, f in zip(reiter, inhalte):
+        if lazy and getattr(r, "open", True) is False:
+            continue
         with r:
             try:
                 f()
@@ -877,19 +884,19 @@ def _tab_sektoren_neu(ctx, sim: dict | None, sek, allok, pi):
         _tab_sektoren(ctx, sek, allok, pi)
 
 
-def _tab_titel(ctx, fred, lade_kurse):
+def _tab_titel(ctx, fred, lade_kurse, auto: bool = False):
     import leistung as LS
 
     if lade_kurse is None:
         st.info("Titel-Check ist hier nicht verfügbar.")
         return
-    LS.titel_check(ctx, fred if fred is not None else ctx.fred, lade_kurse, key="simtc")
+    LS.titel_check(ctx, fred if fred is not None else ctx.fred, lade_kurse, key="simtc", auto=auto)
 
 
-def _tab_heatmap(ctx, fred, lade_kurse, sim):
+def _tab_heatmap(ctx, fred, lade_kurse, sim, auto: bool = True):
     import heatmap as HM
 
-    HM.bereich(ctx, fred if fred is not None else ctx.fred, lade_kurse, key="simhm", tc_key="simtc", sim=sim)
+    HM.bereich(ctx, fred if fred is not None else ctx.fred, lade_kurse, key="simhm", tc_key="simtc", sim=sim, auto=auto)
 
 
 def _tab_leistung(ctx, fred, lade_kurse, perf_lang, perf):

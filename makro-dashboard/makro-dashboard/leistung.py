@@ -332,7 +332,7 @@ def titel_daten(ctx, fred: dict, lade_kurse, hist: dict | None = None, beitrag: 
     ticker = sorted({p["ticker"].upper() for p in aktien})
     etfs = sorted(set(C.SEKTOR_ETF.values()))
     if hist is None or not all(t in hist for t in ticker[:5]):
-        hist, _, _ = A.lade_historie(tuple(sorted(set(ticker + etfs + [A.SPX, A.RF_TICKER]))), 1)
+        hist, _, _ = A.lade_historie(tuple(sorted(set(ticker + etfs + [A.SPX, A.RF_TICKER, A.NEUTRAL_PROXY]))), 1)
     if A.SPX not in hist:
         raise RuntimeError("Kursdaten von Yahoo Finance sind gerade nicht erreichbar – bitte später nochmals versuchen.")
     heute = pd.Timestamp.today().normalize()
@@ -346,6 +346,35 @@ def titel_daten(ctx, fred: dict, lade_kurse, hist: dict | None = None, beitrag: 
     if beitrag is None or not len(beitrag):
         beitrag = A.risikobeitraege(R, gew) if len(R) else pd.Series(dtype=float)
     korr = R.corr() if len(R.columns) > 1 else pd.DataFrame()
+    # Update 40: Kennzahlen je Titel wie in der Analyse (analyse.kennzahlen gegen den S&P 500, risikoloser Zins wie dort) und
+    # Korrelation zum Rest des Portfolios (Treasuries über den Treasury-ETF der Benchmark, Cash verzinst wie in der Simulation)
+    kz, kz_info = {}, {}
+    try:
+        w_tr = float(b.loc[b["klasse"] == "Treasury", "wert"].sum()) / total if total else 0.0
+        mit = sorted(t for t in gew if t in hist) + [A.SPX] + ([A.NEUTRAL_PROXY] if A.NEUTRAL_PROXY in hist and w_tr > 0 else [])
+        Rk, _ = A.renditen(hist, sorted(set(mit)))
+        if len(Rk) >= 20 and A.SPX in Rk.columns:
+            rf = A.rf_reihe(hist, Rk.index)
+            g_all = {t: w_ for t, w_ in gew.items() if t in Rk.columns}
+            if A.NEUTRAL_PROXY in Rk.columns:
+                g_all[A.NEUTRAL_PROXY] = g_all.get(A.NEUTRAL_PROXY, 0.0) + w_tr
+            c_ = max(0.0, 1 - sum(g_all.values()))
+            r_p = A.portfolio_reihe(Rk, rf, g_all, c_)
+            for t in gew:
+                if t not in Rk.columns:
+                    continue
+                ke = A.kennzahlen(Rk[t], rf, Rk[A.SPX])
+                rest = r_p - Rk[t] * gew[t]
+                kz[t] = dict(k_rendite=ke.get("rendite"), k_vola=ke.get("vola"), k_sharpe=ke.get("sharpe"), k_sortino=ke.get("sortino"),
+                             k_beta=ke.get("beta"), k_alpha=ke.get("alpha"), k_mdd=ke.get("mdd"), k_var95=ke.get("var95"),
+                             k_korr=ke.get("korr"), korr_rest=float(np.corrcoef(Rk[t], rest)[0, 1]) if rest.std() > 0 else None)
+            kz_info = dict(R=Rk[[t for t in gew if t in Rk.columns]], von=Rk.index[0], bis=Rk.index[-1], tage=len(Rk),
+                           k_port=A.kennzahlen(r_p, rf, Rk[A.SPX]),
+                           k_aktien=A.kennzahlen(A.portfolio_reihe(Rk, rf, {t: w_ / sum(gew.values()) for t, w_ in gew.items()
+                                                                            if t in Rk.columns}, 0.0), rf, Rk[A.SPX]),
+                           k_spx=A.kennzahlen(Rk[A.SPX], rf, Rk[A.SPX]))
+    except Exception:  # noqa: BLE001 – Kennzahlen sind Zusatz, der Titel-Check läuft auch ohne
+        kz, kz_info = {}, {}
     try:
         import newsdaten as N
         import sektor_news_seite as SNS
@@ -381,6 +410,7 @@ def titel_daten(ctx, fred: dict, lade_kurse, hist: dict | None = None, beitrag: 
         z["gv_usd"] = z["wert"] - z["einstand"] if z["einstand"] is not None else None
         z["auswahl_usd"] = z["einstand"] * z["rel_kauf"] / 100 if z["einstand"] is not None and z["rel_kauf"] is not None else None
         z["kaufdatum"] = kd
+        z.update(kz.get(t, {}))
         if s is not None and len(s) >= 200:
             ma50, ma200 = float(s.iloc[-50:].mean()), float(s.iloc[-200:].mean())
             z["unter200"], z["ma50_unter_200"] = float(s.iloc[-1]) < ma200, ma50 < ma200
@@ -409,7 +439,7 @@ def titel_daten(ctx, fred: dict, lade_kurse, hist: dict | None = None, beitrag: 
                 pass
         zeilen.append(z)
     df = pd.DataFrame(zeilen)
-    df.attrs.update(total=total, kapital=kapital, stand=max((s.index[-1] for s in hist.values()), default=None),
+    df.attrs.update(kz=kz_info, total=total, kapital=kapital, stand=max((s.index[-1] for s in hist.values()), default=None),
                     etf_r={e: {"1": _r(hist.get(e), 1), "5": _r(hist.get(e), 5), "20": _r(hist.get(e), 21)} for e in etfs + [A.SPX]})
     # Ersatz im Sektor: stärkster Titel desselben Sektors (1 Monat relativ), der selbst grün ist
     vorlauf = [titel_regeln(z)[0] for z in zeilen]
@@ -428,7 +458,7 @@ def titel_daten(ctx, fred: dict, lade_kurse, hist: dict | None = None, beitrag: 
     return erg
 
 
-def titel_check(ctx, fred: dict, lade_kurse, key: str = "tc"):
+def titel_check(ctx, fred: dict, lade_kurse, key: str = "tc", auto: bool = False):
     st.markdown("Jede Aktie im Bestand nach festen Regeln geprüft – **rot** = mehrere oder schwere Befunde, **gelb** = ein Befund, "
                 "**grün** = unauffällig. Grundlage fürs Umschichten am Monatsende.")
     with st.expander("Welche Regeln?"):
@@ -445,8 +475,11 @@ def titel_check(ctx, fred: dict, lade_kurse, key: str = "tc"):
     ss = st.session_state
     h = _bestand_hash(ctx)
     df = ss.get(f"{key}_df") if ss.get(f"{key}_hash") == h else None
-    if st.button("Titel prüfen" if df is None else "Neu prüfen", type="primary" if df is None else "secondary",
-                 key=f"{key}_los", icon=":material/fact_check:", help="Lädt ein Jahr Kursgeschichte aller Titel (etwa 30 Sekunden)."):
+    if df is not None and "k_sharpe" not in df.columns and "r1" in df.columns and auto:
+        df = None                                    # Daten von vor Update 40 → mit Kennzahlen neu laden
+    knopf = st.button("Titel prüfen" if df is None else "Neu prüfen", type="primary" if df is None else "secondary",
+                      key=f"{key}_los", icon=":material/fact_check:", help="Lädt ein Jahr Kursgeschichte aller Titel (etwa 30 Sekunden).")
+    if knopf or (auto and df is None):
         try:
             bt = None
             for k_ in ("lst_bt", "simperf_bt"):
