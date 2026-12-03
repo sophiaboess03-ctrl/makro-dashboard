@@ -122,9 +122,10 @@ class Budget:
         return ""
 
     def anfrage(self, prompt: str, zweck: str, max_tokens: int = 600, schaetzung_out: int | None = None,
-                system: str | None = None, timeout: int = 120) -> str | None:
+                system: str | None = None, timeout: int = 120, werkzeug: dict | None = None) -> str | None:
         """Text der Antwort oder None (kein Key, Deckel erreicht oder Fehler). Prüft vorher, ob die Abfrage
-        (grob geschätzt) noch unter den Deckel passt."""
+        (grob geschätzt) noch unter den Deckel passt. werkzeug (Update 34): {"name", "description", "input_schema"} – die KI
+        muss ihr Ergebnis über dieses Werkzeug liefern; zurück kommt dann garantiert gültiges JSON (als Text)."""
         if not self.aktiv:
             return None
         grob = kosten(self.modell, len(prompt) // 3 + 400, schaetzung_out or max_tokens)
@@ -140,7 +141,9 @@ class Budget:
                                   headers={"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
                                            "content-type": "application/json"},
                                   json={"model": self.modell, "max_tokens": max_tokens, "system": system or SYSTEM,
-                                        "messages": [{"role": "user", "content": prompt}]})
+                                        "messages": [{"role": "user", "content": prompt}],
+                                        **({"tools": [werkzeug], "tool_choice": {"type": "tool", "name": werkzeug["name"]}}
+                                           if werkzeug else {})})
             except requests.Timeout:
                 self.fehler.append(f"{zweck}: keine Antwort innert {timeout} s")
                 return None
@@ -171,6 +174,10 @@ class Budget:
         p[2] += out
         p[3] += kosten(self.modell, inp, out)
         self.letzter_stop = j.get("stop_reason")
+        if werkzeug:
+            for b in j.get("content", []):
+                if b.get("type") == "tool_use" and isinstance(b.get("input"), dict):
+                    return json.dumps(b["input"], ensure_ascii=False)
         return "".join(b.get("text", "") for b in j.get("content", []))
 
     def zeilen(self, person: str = "KI-Lauf") -> list[dict]:
@@ -213,11 +220,44 @@ def json_aus(text: str | None):
     if not text:
         return None
     t = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-    for anfang, ende in (("[", "]"), ("{", "}")):
+    paare = [("[", "]"), ("{", "}")]
+    paare.sort(key=lambda p: t.find(p[0]) if t.find(p[0]) >= 0 else len(t))     # Update 34: was zuerst kommt, zuerst
+    for anfang, ende in paare:
         i, j = t.find(anfang), t.rfind(ende)
         if i >= 0 and j > i:
             try:
                 return json.loads(t[i:j + 1])
             except ValueError:
                 continue
+    i = min([x for x in (t.find("{"), t.find("[")) if x >= 0], default=-1)
+    return json_reparieren(t[i:]) if i >= 0 else None
+
+
+def json_reparieren(t: str):
+    """Abgeschnittenes JSON retten: bis zum letzten vollständigen Element kürzen und offene Klammern schliessen."""
+    stapel, in_str, esc, punkte = [], False, False, []
+    for k, ch in enumerate(t):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stapel.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stapel:
+                stapel.pop()
+            punkte.append((k + 1, list(stapel)))
+        elif ch == ",":
+            punkte.append((k, list(stapel)))
+    for pos, st_ in reversed(punkte[-400:]):
+        try:
+            return json.loads(t[:pos].rstrip().rstrip(",") + "".join(reversed(st_)))
+        except ValueError:
+            continue
     return None

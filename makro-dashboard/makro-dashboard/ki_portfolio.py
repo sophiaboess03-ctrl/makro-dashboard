@@ -27,7 +27,7 @@ from makro import config as C
 from storage import jetzt, zahl
 
 MODELL = "claude-sonnet-5-5"
-MAX_OUT = 8000
+MAX_OUT = 12000
 BESTAND = "__bestand__"
 SIM = "__simulation__"          # Update 31: offizielles Simulationsportfolio FHGR (Dozenten-App)
 SIM_NAME = "Simulationsportfolio FHGR"
@@ -651,8 +651,9 @@ Regeln für Beobachtungspunkte:
 - Wenn sich etwas nicht messbar machen lässt, «groesse» leer lassen (dann prüft das Team von Hand).
 - «stufe»: Info, Prüfen oder Handeln. «reaktion»: was wir dann konkret tun bzw. prüfen.
 - 6 bis 12 Beobachtungspunkte, wichtigste zuerst. 4 bis 8 Schwachpunkte, wichtigste zuerst.
+- Knapp formulieren: Beschreibung, Belege, Massnahme, Warum und Reaktion je höchstens 2 Sätze; «betroffen» höchstens 8 Einträge.
 
-Antworte NUR mit JSON in diesem Format (keine Erklärung davor oder danach):
+Gib das Ergebnis über das Werkzeug «portfolio_analyse» zurück, mit diesem Aufbau:
 {"fazit": "3–5 Sätze",
  "schwachpunkte": [{"titel": "...", "schwere": "hoch|mittel|tief", "beschreibung": "...", "belege": "Zahlen aus dem Material",
                     "betroffen": ["Ticker oder Sektor"], "massnahme": "Vorschlag"}],
@@ -661,6 +662,30 @@ Antworte NUR mit JSON in diesem Format (keine Erklärung davor oder danach):
  "staerken": ["..."],
  "fragen_ans_team": ["..."]}
 """
+
+
+_TXT = {"type": "string"}
+WERKZEUG = {  # Update 34: strukturierte Antwort → immer gültiges JSON
+    "name": "portfolio_analyse",
+    "description": "Ergebnis der Portfolio-Analyse: Fazit, Schwachpunkte, Beobachtungspunkte, Stärken, Fragen ans Team.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "fazit": _TXT,
+            "schwachpunkte": {"type": "array", "maxItems": 8, "items": {"type": "object", "properties": {
+                "titel": _TXT, "schwere": {"type": "string", "enum": ["hoch", "mittel", "tief"]}, "beschreibung": _TXT,
+                "belege": _TXT, "betroffen": {"type": "array", "items": _TXT, "maxItems": 8}, "massnahme": _TXT},
+                "required": ["titel", "schwere", "beschreibung"]}},
+            "beobachten": {"type": "array", "maxItems": 12, "items": {"type": "object", "properties": {
+                "titel": _TXT, "warum": _TXT, "groesse": _TXT, "ticker": _TXT, "sektor": _TXT, "op": _TXT,
+                "wert": {"description": "Schwelle als Zahl oder Datum JJJJ-MM-TT"}, "stufe": {"type": "string", "enum": ["Info", "Prüfen", "Handeln"]},
+                "reaktion": _TXT}, "required": ["titel", "warum"]}},
+            "staerken": {"type": "array", "items": _TXT, "maxItems": 6},
+            "fragen_ans_team": {"type": "array", "items": _TXT, "maxItems": 6},
+        },
+        "required": ["fazit", "schwachpunkte", "beobachten"],
+    },
+}
 
 
 def prompt(mat: dict) -> str:
@@ -1005,17 +1030,18 @@ def bereich_portfolio(ctx, fred: dict, lade_kurse, fest: str | None = None):
                 st.write(f"Material: {len(mat['ticker'])} Titel, ca. {_de(len(pr) / 3 / 1000, 0)}k Tokens · geschätzte Kosten "
                          f"{_de(kosten_schaetzung(pr, modell), 2)} USD")
                 st.write("KI analysiert (dauert 30–90 Sekunden) …")
-                text = b.anfrage(pr, "Portfolio-Analyse", max_tokens=MAX_OUT, schaetzung_out=4500, timeout=300)
-                if text is not None and ki.json_aus(text) is None and b.letzter_stop == "max_tokens":
-                    st.write("Antwort war zu lang und wurde abgeschnitten – zweiter Versuch mit mehr Platz …")
-                    text = b.anfrage(pr + "\n\nWICHTIG: Antworte knapp (höchstens 8 Schwachpunkte und 10 Beobachtungspunkte), "
-                                     "nur das JSON.", "Portfolio-Analyse", max_tokens=MAX_OUT * 2, schaetzung_out=6000, timeout=300)
+                text = b.anfrage(pr, "Portfolio-Analyse", max_tokens=MAX_OUT, schaetzung_out=4500, timeout=300, werkzeug=WERKZEUG)
+                if text is not None and not isinstance(ki.json_aus(text), dict) and b.letzter_stop == "max_tokens":
+                    st.write("Antwort war zu lang und wurde abgeschnitten – zweiter Versuch, kürzer …")
+                    text = b.anfrage(pr + "\n\nWICHTIG: sehr knapp – höchstens 6 Schwachpunkte und 8 Beobachtungspunkte, "
+                                     "jedes Feld höchstens ein Satz.", "Portfolio-Analyse", max_tokens=MAX_OUT, schaetzung_out=4000,
+                                     timeout=300, werkzeug=WERKZEUG)
                 ki.app_protokoll(b)
                 if text is None:
                     stat.update(label="KI nicht verfügbar: " + ("; ".join(b.fehler) or "unbekannt"), state="error")
                     return
                 j = ki.json_aus(text)
-                if j is None:
+                if not isinstance(j, dict):
                     stat.update(label="Die KI-Antwort war kein vollständiges JSON" + (" (abgeschnitten)" if b.letzter_stop ==
                                 "max_tokens" else "") + " – bitte nochmals starten.", state="error")
                     return
