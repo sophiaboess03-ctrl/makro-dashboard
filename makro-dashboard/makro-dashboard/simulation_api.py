@@ -357,6 +357,11 @@ def _ist_reihe(df: pd.DataFrame) -> bool:
 
 def reihen(obj, pfad: tuple = ()) -> list[tuple[str, pd.DataFrame]]:
     """Zeitreihen: Listen von {datum, wert…}, dicts {datum: wert} oder parallele Listen (Daten + Werte)."""
+    if not pfad:
+        import dozent_schema as DS
+
+        if DS.ist_performance(obj):              # Update 39: Verlauf seit Start (Dezimal) aus `zeilen[P].reihe`
+            return DS.reihen(obj)
     out = []
     if isinstance(obj, list):
         dicts = [x for x in obj if isinstance(x, dict)]
@@ -572,6 +577,10 @@ def treasury_details(r) -> tuple[float | None, pd.Timestamp | None]:
 
 
 def portfolio_info(p) -> dict:
+    import dozent_schema as DS
+
+    if DS.ist_portfolio(p):                      # Update 39: bekanntes Format der Dozenten-App → feste Zuordnung
+        return DS.portfolio_info(p)
     pos, roh, pfad = positionen_df(p)
     top = p if isinstance(p, dict) else {}
     skal = {k: v for k, v in top.items() if _skalar(v)}
@@ -771,6 +780,14 @@ def _einheit(t) -> tuple[str, str] | None:
 
 def gewichte_lang(obj) -> pd.DataFrame:
     """Lange Tabelle (art, name, mass, wert) für Klassen und Sektoren aus beliebig verschachteltem JSON."""
+    import dozent_schema as DS
+
+    if DS.ist_allokation(obj):                   # Update 39: feste Zuordnung (Sektorcodes GICS, Monate, «Ziel» = gültiger Monat)
+        return DS.allokation_lang(obj)
+    if DS.ist_sektoren(obj):
+        return DS.sektoren_lang(obj)
+    if DS.ist_benchmark(obj):
+        return DS.benchmark_lang(obj)
     zeilen = []
     for pfad, v in blaetter(obj):
         w = zahl(v)
@@ -830,6 +847,12 @@ def _treffer(n: str, worte: list[str]) -> bool:
 
 def renditen_lang(obj) -> pd.DataFrame:
     """Renditen (ebene, name, seite, periode, wert) aus beliebig verschachteltem JSON."""
+    import dozent_schema as DS
+
+    if DS.ist_performance(obj):                  # Update 39: feste Zuordnung (Seit Start = hpr, Bm/Comp getrennt)
+        return DS.renditen_lang(obj)
+    if DS.ist_benchmark(obj):
+        return DS.benchmark_renditen(obj)
     zeilen = []
     for pfad, v in blaetter(obj):
         w = zahl(v)

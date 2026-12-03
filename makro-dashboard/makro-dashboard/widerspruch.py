@@ -66,6 +66,51 @@ def antworten(tab: pd.DataFrame | None, monat_id: str) -> dict:
     return out
 
 
+def _app(teil: str):
+    try:
+        import simulation_seite as SS
+
+        return SS.cache_daten(teil)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def antworten_app(monat_id: str) -> dict | None:
+    """Abgegebene Antworten aus der Dozenten-App (Zwischenspeicher, Update 39) im Format von `antworten`."""
+    import dozent_schema as DS
+
+    ew = _app("erwartungen")
+    if not DS.ist_erwartungen(ew):
+        return None
+    x = DS.erwartungen(ew).get(monat_id)
+    if not x or not x["gespeichert"]:
+        return None
+    out = {}
+    for nr, a in x["antworten"].items():
+        antwort = json.dumps({"oben": a.get("oben", []), "unten": a.get("unten", [])}, ensure_ascii=False) if nr == 12 else (a.get("antwort") or "")
+        out[nr] = dict(antwort=antwort, ueberzeugung=a.get("ueberzeugung") or "", begruendung=a.get("begruendung", ""), modell_p=None,
+                       modell_antwort="", person="Dozenten-App", zeit="")
+    if x.get("szenario"):
+        out["haupt"] = dict(antwort="", ueberzeugung="", begruendung=x["szenario"], modell_p=None, modell_antwort="", person="Dozenten-App", zeit="")
+    return out
+
+
+def taktik_app(monat_id: str) -> dict | None:
+    """In der Dozenten-App erfasste Taktik des Monats: {aktien, anleihen, cash, sektoren (% Vermögen)} oder None."""
+    import dozent_schema as DS
+
+    al = _app("allokation")
+    if not DS.ist_allokation(al):
+        return None
+    m = next((x for x in al.get("monate") or [] if str(x.get("monat")) == monat_id), None)
+    if not m or m.get("herkunft") != "erfasst":
+        return None
+    k = {DS.KLASSE.get(a): float(v) for a, v in (m.get("klassen") or {}).items()}
+    return dict(aktien=k.get("Aktien", 0.0), anleihen=k.get("Treasuries", 0.0), cash=k.get("Cash", 0.0),
+                sektoren={DS.GICS[str(c)]: float(v) for c, v in (m.get("sektoren") or {}).items() if str(c) in DS.GICS},
+                status=m.get("status"))
+
+
 def richtung(f: dict, antwort: str) -> int | None:
     """−1 = tiefer/fällt/Senkung, 0 = Mitte, +1 = höher/steigt/Erhöhung (Vorzeichen der Simulationsgrösse)."""
     for txt, lo, hi in f.get("optionen", []):
@@ -79,7 +124,16 @@ def taktik_monat(ctx, monat: dict) -> dict:
     import taktik as T
 
     t = T.lese(ctx.tabellen.get("taktik"), monat["id"])
-    if t is not None:
+    ta = taktik_app(monat["id"])
+    if ta is not None:            # Update 39: bewertet wird die in der Dozenten-App erfasste Taktik (Duration/TIPS aus dem Dashboard)
+        basis = t or dict(duration=ctx.alloc.get("duration"), tips=ctx.alloc.get("tips"), begruendung="", person="", zeit="")
+        t_app = dict(basis, aktien=ta["aktien"], anleihen=ta["anleihen"], cash=ta["cash"], sektoren=ta["sektoren"],
+                     person="Dozenten-App", zeit=str(basis.get("zeit") or ""))
+        a = T.alloc_dict(t_app, monat, ctx.alloc["neutral"], ctx.ips, ctx.alloc.get("regeln", []), ctx.gew, ctx.tabellen)
+        quelle = (f"Taktik {monat['name']} aus der Dozenten-App ({ta['status']}); Duration und TIPS aus dem Dashboard"
+                  + ("" if t is not None else " (gültige Taktik)"))
+        gespeichert = t is not None
+    elif t is not None:
         a = T.alloc_dict(t, monat, ctx.alloc["neutral"], ctx.ips, ctx.alloc.get("regeln", []), ctx.gew, ctx.tabellen)
         quelle = f"Taktik {monat['name']} ({t['person']}, {t['zeit'][:10]})"
         gespeichert = True
@@ -489,8 +543,10 @@ def regeln_begruendungen(ctx, a: dict, tk: dict, monat: dict) -> list[dict]:
 
 
 def alle(ctx, monat: dict) -> tuple[list[dict], dict]:
-    a = antworten(ctx.tabellen.get("erwartungen"), monat["id"])
+    a_app = antworten_app(monat["id"])
+    a = a_app if a_app is not None else antworten(ctx.tabellen.get("erwartungen"), monat["id"])
     tk = taktik_monat(ctx, monat)
+    tk["quelle_antworten"] = "Dozenten-App (abgegeben)" if a_app is not None else "Dashboard"
     out = []
     for f in (lambda: regeln_erwartung_taktik(ctx, a, tk), lambda: regeln_erwartungen(ctx, a), lambda: regeln_szenarien(ctx, a, tk, monat),
               lambda: regeln_sektoren(ctx, tk), lambda: regeln_begruendungen(ctx, a, tk, monat)):
@@ -579,7 +635,7 @@ def seite(ctx):
     if not _offen(monat):
         st.info(f"Die Frist für {monat['name']} ist vorbei – die Abgaben sind endgültig. Die Prüfung zeigt, wie stimmig sie waren "
                 "(nützlich für den Rückblick und die Präsentation).", icon=":material/lock:")
-    st.caption(f"Grundlage: {tk['quelle']} · Aktien {ui.de(tk['aktien'], 3, False)} % ({_f(tk['tilt'])} Pp. vs. SAA) · Duration "
+    st.caption(f"Grundlage: {tk['quelle']} · Antworten: {tk.get('quelle_antworten', 'Dashboard')} · Aktien {ui.de(tk['aktien'], 3, False)} % ({_f(tk['tilt'])} Pp. vs. SAA) · Duration "
                f"{ui.de(tk['duration'], 2) if tk.get('duration') is not None else '–'} J. (Benchmark {ui.de((ctx.bond or {}).get('duration'), 2)} J.)")
     nur = st.segmented_control("Zeigen", ["Alle", "Nur Probleme"], default="Nur Probleme", key="wid_filter") or "Nur Probleme"
     for b in BEREICHE:

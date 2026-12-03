@@ -37,13 +37,16 @@ NAME = {OK: "OK", WARN: "Warnung", FEHLER: "Fehler", INFO: "Hinweis", OFFEN: "ni
 SYMBOL = {OK: "✓", WARN: "!", FEHLER: "✕", INFO: "i", OFFEN: "–"}
 RANG = {FEHLER: 0, WARN: 1, OFFEN: 2, INFO: 3, OK: 4}
 B_DOZ, B_RECH, B_DATEN, B_LUECKEN = ("Tracker gegen Dozenten-App", "Rechnungen im Dashboard", "Daten & Abläufe", "Bekannte Lücken")
-BEREICHE = [B_DOZ, B_RECH, B_DATEN, B_LUECKEN]
+B_ABG = "Abgaben: Dashboard gegen Dozenten-App"
+BEREICHE = [B_DOZ, B_ABG, B_RECH, B_DATEN, B_LUECKEN]
 BEREICH_TEXT = {
     B_DOZ: "Stimmt unser Tracker (Seite «Portfolio») mit dem offiziellen Simulationsportfolio überein? Grundlage für alle "
            "Kennzahlen, Monitoring-Mails und das Rebalancing.",
     B_RECH: "Gehen die Rechnungen im Dashboard auf (Summen, Nullsummen, Grenzen)? Unabhängig nachgerechnet.",
     B_DATEN: "Sind die Daten aktuell und vollständig, laufen die automatischen Abläufe?",
     B_LUECKEN: "Bekannte Vereinfachungen des Trackers – was sie ausmachen und ob die Dozenten-App es anders rechnet.",
+    B_ABG: "Steht im Dashboard dasselbe wie in der Dozenten-App (Taktik, Erwartungen, IPS, Benchmark)? Bewertet wird, was in der "
+           "Dozenten-App steht – das Dashboard muss es spiegeln, damit Monitoring, Rebalancing und Widerspruchs-Detektor stimmen.",
 }
 
 
@@ -236,6 +239,10 @@ def pruefe_dozent(ctx, fred, lade_kurse, tr: dict | None) -> list[dict]:
                      "Mit dem Dozenten klären (Frage «Treasury-Kurse und Marchzins»); in Präsentationen erwähnen, falls die Rendite "
                      "deshalb tiefer aussieht."))
 
+    try:
+        out += pruefe_einstand(tr, pi)
+    except Exception as e:  # noqa: BLE001
+        out.append(P(B_DOZ, "Einstand je Titel", OFFEN, f"nicht auswertbar ({type(e).__name__})"))
     # Rendite seit Start, Gewinne, Kupons
     try:
         perf = dz["perf"]
@@ -282,13 +289,164 @@ def pruefe_dozent(ctx, fred, lade_kurse, tr: dict | None) -> list[dict]:
                          "Tracker: gleitender Einstandskurs (Durchschnittskosten) inkl. Marchzins.",
                          "" if abs(d) <= 1 else "Prüfen, ob die Dozenten-App FIFO statt Durchschnittskosten rechnet."))
         if "zinsen" not in k["quelle_tracker"] and _ok(k.get("zinsen")):
-            d = tr["kupons"] - float(k["zinsen"])
-            out.append(P(B_DOZ, "Zinsen und Kupons", _stufe(d, 1, 100),
-                         f"Tracker Kupons {_usd(tr['kupons'], 2)} · Dozenten-App «Zinsen und Coupons» {_usd(k['zinsen'], 2)}", "±1 USD",
-                         "Die Dozenten-App zählt hier evtl. auch den Zins auf Cash mit (Tracker: " + _usd(tr["zins_cash"], 2) + ").",
-                         ""))
+            z_d = float(k["zinsen"])
+            kand = [("Kupons", tr["kupons"]), ("Kupons + Zins auf Cash", tr["kupons"] + tr["zins_cash"])]
+            was, z_t = min(kand, key=lambda x: abs(x[1] - z_d))
+            d = z_t - z_d
+            out.append(P(B_DOZ, "Zinsen und Coupons", _stufe(d, 1, 50),
+                         f"Dozenten-App {_usd(z_d, 2)} · Tracker {was} {_usd(z_t, 2)} · {_usd(d, 2, True)}", "±1 USD",
+                         f"Tracker: Kupons {_usd(tr['kupons'], 2)}, Zins auf Cash {_usd(tr['zins_cash'], 2)} (SOFR − 0,5 %, Act/360, "
+                         "Gutschrift monatlich). Weicht es ab, rechnet die Dozenten-App den Cash-Zins anders (Satz, Tage, Gutschrift).",
+                         "" if abs(d) <= 1 else "Offene Frage «Zins auf Cash» an den Dozenten; danach cashzins.py angleichen."))
     except Exception as e:  # noqa: BLE001
         out.append(P(B_DOZ, "Rendite seit Start", OFFEN, f"nicht auswertbar ({type(e).__name__})"))
+    return out
+
+
+def pruefe_einstand(tr: dict, pi: dict) -> list[dict]:
+    """Einstand je Titel: unser Tracker (gleitend, Treasuries clean ohne Marchzins) gegen «einstandBetrag» der Dozenten-App."""
+    import simulation_api as S
+
+    pos = pi["positionen"]
+    if "einstand_betrag" not in pos or pos["einstand_betrag"].isna().all():
+        return []
+    ein_t = {S.titel_schluessel(q["klasse"], q["ticker"], q["name"]): float(q["einstand"]) for q in tr["pos"].values()}
+    abw, n, summe = [], 0, 0.0
+    for _, r in pos.iterrows():
+        if pd.isna(r.get("einstand_betrag")):
+            continue
+        k = S.titel_schluessel(r["klasse"], r["ticker"], r["name"], r.get("isin"))
+        if k not in ein_t:
+            continue
+        n += 1
+        d = ein_t[k] - float(r["einstand_betrag"])
+        summe += d
+        if abs(d) > 1:
+            abw.append((abs(d), f"{r['ticker']} {_usd(d, 2, True)}"))
+    abw.sort(reverse=True)
+    return [P(B_DOZ, "Einstand je Titel", OK if not abw else WARN if len(abw) <= 3 and abs(summe) < 1000 else FEHLER,
+              f"{n - len(abw)} von {n} gleich" + (f" · Summe der Abweichungen {_usd(summe, 2, True)} · grösste: "
+                                                  + ", ".join(x for _, x in abw[:6]) if abw else ""),
+              "±1 USD je Titel", "Einstand = bezahlter Betrag (Aktien Stück × Kurs, Treasuries Nominal × Kurs clean, ohne Marchzins), "
+              "bei Teilverkäufen gleitender Durchschnitt. Er bestimmt «Wertgewinn offen» und «Realisiert».",
+              "" if not abw else "Transaktionsliste der Dozenten-App erneut importieren (Seite Portfolio → Transaktionen).")]
+
+
+def pruefe_abgaben(ctx, ant: dict) -> list[dict]:
+    """Taktik, Erwartungen, IPS und Benchmark: Dashboard gegen das, was in der Dozenten-App gespeichert ist."""
+    import dozent_schema as DS
+    import taktik as T
+
+    out = []
+    g = lambda p: (ant.get(p) or {}).get("daten")  # noqa: E731
+    al, ew, ip, bm = g("allokation"), g("erwartungen"), g("ips"), g("benchmark")
+    # Taktik je Monat
+    if DS.ist_allokation(al):
+        for m in al.get("monate") or []:
+            mid = str(m.get("monat"))
+            name = C.MONAT_BY_ID.get(mid, {}).get("name", mid)
+            t = T.lese(ctx.tabellen.get("taktik"), mid)
+            app_k = {DS.KLASSE.get(k): float(v) for k, v in (m.get("klassen") or {}).items()}
+            app_s = {DS.GICS.get(str(c)): float(v) for c, v in (m.get("sektoren") or {}).items()}
+            erfasst = m.get("herkunft") == "erfasst"
+            if t is None:
+                out.append(P(B_ABG, f"Taktik {name}", INFO if not erfasst else WARN,
+                             "im Dashboard noch nicht gespeichert" + (f" · Dozenten-App: erfasst ({m.get('status')})" if erfasst else
+                                                                       " · Dozenten-App übernimmt den Vormonat"), "",
+                             "", "Taktik im Dashboard speichern (Seite Taktik)." if erfasst else ""))
+                continue
+            dk = {"Aktien": t["aktien"] - app_k.get("Aktien", 0), "Treasuries": t["anleihen"] - app_k.get("Treasuries", 0),
+                  "Cash": t["cash"] - app_k.get("Cash", 0)}
+            sek_d = {s_: float((t.get("sektoren") or {}).get(s_, 0.0)) - app_s.get(s_, 0.0) for s_ in C.SEKTOREN} if app_s else {}
+            gross = [f"{k_} {ui.de(v, 3, True)} Pp." for k_, v in {**dk, **sek_d}.items() if abs(v) > 0.0051]
+            klein = max([abs(v) for v in {**dk, **sek_d}.values()] or [0])
+            if not erfasst:
+                st_ = INFO if not gross else WARN
+                txt = "In der Dozenten-App noch nicht erfasst – sie übernimmt den Vormonat. "
+            else:
+                st_ = OK if not gross else FEHLER
+                txt = ""
+            out.append(P(B_ABG, f"Taktik {name}", st_,
+                         ("Dashboard = Dozenten-App" + (f" (Rundung ≤ {ui.de(klein, 3)} Pp.)" if klein > 1e-9 else "")) if not gross
+                         else "abweichend: " + "; ".join(gross[:8]), "gleich (die App speichert 2 Nachkommastellen)",
+                         txt + f"Dozenten-App: Status {m.get('status')}, wirksam ab {m.get('wirksamAb')}.",
+                         "" if not gross else ("Abgabe in der Dozenten-App korrigieren (vor der Frist) oder die Taktik im Dashboard "
+                                                "auf den abgegebenen Stand setzen." if erfasst else "Taktik in der Dozenten-App erfassen.")))
+    # Erwartungen je Monat
+    if DS.ist_erwartungen(ew):
+        import dozent as D
+
+        app = DS.erwartungen(ew)
+        for mid, x in app.items():
+            name = C.MONAT_BY_ID.get(mid, {}).get("name", mid)
+            dash = D.antworten(ctx.tabellen.get("erwartungen"), mid)
+            if not x["gespeichert"]:
+                out.append(P(B_ABG, f"Erwartungen {name}", INFO, "in der Dozenten-App noch nicht gespeichert"
+                             + (f" · im Dashboard {len([k for k in dash if k != 'haupt'])} Antworten" if dash else ""), "", "",
+                             "Vor der Frist in der Dozenten-App speichern." if dash else ""))
+                continue
+            abw = []
+            for nr, a in x["antworten"].items():
+                d = dash.get(nr)
+                if d is None:
+                    abw.append(f"F{nr} fehlt im Dashboard")
+                    continue
+                if nr == 12:
+                    try:
+                        j = json.loads(d["antwort"])
+                    except (ValueError, TypeError):
+                        j = {}
+                    if set(j.get("oben", [])) != set(a.get("oben", [])) or set(j.get("unten", [])) != set(a.get("unten", [])):
+                        abw.append(f"F12 App oben {', '.join(a['oben'])} / unten {', '.join(a['unten'])}")
+                elif d.get("antwort") != a.get("antwort"):
+                    abw.append(f"F{nr} App «{a.get('antwort')}», Dashboard «{d.get('antwort')}»")
+                if a.get("ueberzeugung") and d.get("ueberzeugung") != a.get("ueberzeugung"):
+                    abw.append(f"F{nr} Überzeugung App {a['ueberzeugung']}, Dashboard {d.get('ueberzeugung') or '–'}")
+            out.append(P(B_ABG, f"Erwartungen {name}", OK if not abw else FEHLER,
+                         f"{len(x['antworten'])} Antworten gleich" if not abw else "; ".join(abw[:8]) + (f" (+{len(abw) - 8})" if len(abw) > 8 else ""),
+                         "Antwort und Überzeugung gleich", "Bewertet werden die Antworten in der Dozenten-App"
+                         + (" (Monat gesperrt)." if x["gesperrt"] else "."),
+                         "" if not abw else "Dashboard (Seite «Erwartungen (Dozent)») auf den abgegebenen Stand setzen, damit Feedback, "
+                                            "Brier-Score und Widerspruchs-Detektor mit den echten Antworten rechnen."))
+        u = DS.ueberzeugung(ew)
+        if u:
+            out.append(P(B_ABG, "Überzeugungsstufen", OK if [p_ for *_, p_ in u] == [p_ for _, p_ in C.UEBERZEUGUNG] else WARN,
+                         " / ".join(f"{n} {ui.de(p_, 0)} %" for _, n, p_ in u), "gleich wie im Dashboard",
+                         "Werden aus der Dozenten-App übernommen (früher angenommen: 55 / 70 / 85 %)."))
+    # IPS
+    if DS.ist_ips(ip):
+        z = DS.ips_zahlen(ip)
+        abw = []
+        for k_, v in z.items():
+            dv = (ctx.ips or {}).get(k_)
+            if dv is None or abs(float(dv) - v) > 1e-6:
+                import ips as IPS
+
+                abw.append(f"{IPS.FELDER.get(k_, {}).get('titel', k_)}: App {ui.de(v, 2)}, Dashboard {ui.de(dv, 2) if dv is not None else '–'}")
+        out.append(P(B_ABG, "IPS (Zahlen)", OK if not abw else FEHLER, f"{len(z)} Zahlen gleich" if not abw else "; ".join(abw),
+                     "gleich", "Grenzen aus der Dozenten-App gelten für die Bewertung; das Monitoring prüft gegen die Werte im Dashboard.",
+                     "" if not abw else "Seite IPS im Dashboard angleichen."))
+    # Benchmark-Sektorgewichte
+    if DS.ist_benchmark(bm):
+        try:
+            import benchmark as BM
+
+            m = DS.monat_wirksam((bm.get("gewichte") or {}).get("monate") or [])
+            app = {DS.GICS[str(c)]: float(v) for c, v in ((m or {}).get("wirksam") or {}).items() if str(c) in DS.GICS}
+            dash = BM.sektor_gewichte("gueltig")
+            d = {s_: dash.get(s_, 0) - v for s_, v in app.items()}
+            mx = max((abs(v) for v in d.values()), default=0)
+            idx = (ctx.sek_index or {}).get("gewichte") or {}
+            di = {s_: idx.get(s_, 0) - v for s_, v in app.items()}
+            mi = max((abs(v) for v in di.values()), default=0)
+            out.append(P(B_ABG, "Benchmark-Sektorgewichte", OK if mx <= 0.011 else WARN,
+                         f"wirksam {m.get('monat') if m else ''} (Stichtag {m.get('stichtag') if m else '?'}): grösste Abweichung der "
+                         f"Benchmark-Datei im Dashboard {ui.de(mx, 2)} Pp. · Indexgewichte der Sektorallokation {ui.de(mi, 2)} Pp.",
+                         "≤ 0,01 Pp. (Rundung)", "Die Dozenten-App misst Sektorabweichungen gegen diese wirksamen Gewichte. Die "
+                         "Indexgewichte der Sektorallokation werden mit den Sektor-ETFs fortgeschrieben und dürfen leicht abweichen.",
+                         "" if mx <= 0.011 else "Benchmark-Datei der Dozenten-App neu hochladen (Analyse → Benchmark & Active Share)."))
+        except Exception as e:  # noqa: BLE001
+            out.append(P(B_ABG, "Benchmark-Sektorgewichte", OFFEN, f"nicht auswertbar ({type(e).__name__})"))
     return out
 
 
@@ -638,6 +796,12 @@ def alle(ctx, fred: dict, lade_kurse, mit_dividenden: bool = False) -> list[dict
         tr = None
         out.append(P(B_DOZ, "Unser Tracker", FEHLER, f"Tracker nicht berechenbar ({type(e).__name__}: {str(e)[:120]})"))
     out += pruefe_dozent(ctx, fred, lade_kurse, tr)
+    try:
+        dz = _dozent()
+        if dz is not None:
+            out += pruefe_abgaben(ctx, dz["ant"])
+    except Exception as e:  # noqa: BLE001
+        out.append(P(B_ABG, "Abgaben", OFFEN, f"nicht auswertbar ({type(e).__name__}: {str(e)[:120]})"))
     out += pruefe_rechnungen(ctx)
     out += pruefe_daten(ctx, fred, tr)
     cash_diff = next((p["daten"].get("diff") for p in out if p["bereich"] == B_DOZ and p["name"] == "Cash"), None)

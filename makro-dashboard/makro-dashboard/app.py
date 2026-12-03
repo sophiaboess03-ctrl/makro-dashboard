@@ -54,6 +54,9 @@ from storage import GoogleTabelleStore, LocalStore, SpeicherFehler
 
 st.set_page_config(page_title="Makro-Dashboard USA", page_icon=":material/insights:", layout="wide")
 ui.css()
+# Update 39: Überzeugungsstufen wie in der Dozenten-App (Schnittstelle «erwartungen.ueberzeugung»: gering 50 / mittel 70 / hoch 90 %);
+# sobald die Schnittstelle geladen ist, gelten deren Werte (dozent_schema.ueberzeugung_anwenden)
+C.UEBERZEUGUNG[:] = [("tief", 50), ("mittel", 70), ("hoch", 90)]
 
 
 def secret(key, default=None):

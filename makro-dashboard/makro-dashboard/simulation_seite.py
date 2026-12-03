@@ -103,7 +103,23 @@ def daten() -> dict | None:
     if not key:
         return None
     erzwingen = st.session_state.pop("sim_erzwingen", False)
-    return _laden(basis, key, erzwingen)
+    erg = _laden(basis, key, erzwingen)
+    try:                                   # Update 39: Überzeugungsstufen der Dozenten-App übernehmen
+        import dozent_schema as DS
+
+        DS.ueberzeugung_anwenden((erg["antworten"].get("erwartungen") or {}).get("daten") or {})
+    except Exception:  # noqa: BLE001
+        pass
+    return erg
+
+
+def cache_daten(teil: str):
+    """Antwort eines Bereichs der Dozenten-App aus dem Zwischenspeicher (ohne Netzwerk), sonst None."""
+    basis, key = konfiguration()
+    if not key:
+        return None
+    alt = _SPEICHER.get((basis, S.hashlib_sig(key)))
+    return ((alt[1]["antworten"].get(teil) or {}).get("daten")) if alt else None
 
 
 def _neu_laden_knopf():
@@ -471,6 +487,10 @@ def _usd_v(x, d: int = 2) -> str:
 def kennzahlen_dozent(ctx, ant: dict, team: dict, pi: dict | None, perf: pd.DataFrame) -> dict:
     """Kennzahlen wie in der Dozenten-App («Portfolio»-Kachel). Felder der App haben Vorrang; was die Schnittstelle nicht
     liefert, wird aus den Positionen bzw. unserem Tracker gerechnet (Schlüssel «quelle_tracker» nennt diese Felder)."""
+    if pi is not None and pi.get("schema") == "v1":          # Update 39: alle Kacheln direkt aus der Dozenten-App
+        import dozent_schema as DS
+
+        return DS.kennzahlen(pi, team)
     p = (ant.get("portfolio") or {}).get("daten")
     alle = {k: (ant.get(k) or {}).get("daten") for k in ("portfolio", "performance", "team", "allokation")}
 
@@ -651,7 +671,12 @@ def _kopf_dozent(ctx, ant: dict, team: dict, pi: dict | None, perf: pd.DataFrame
                   ("Zinsen und Coupons (USD)", _farbig(k["zinsen"], (ui.de(k["zinsen"], 2) if k["zinsen"] is not None else "–") + stern("zinsen")), ""),
                   ("TWR Gesamtportfolio", _farbig(k["twr"], _pct(k["twr"], 2, True) + stern("twr")), ""),
                   ("MWR Gesamtportfolio", _farbig(k["mwr"], _pct(k["mwr"], 2, True) + stern("mwr")), "")])
-    if k["quelle_tracker"]:
+    if k.get("schema") == "v1":
+        st.caption(f"Alle Werte direkt aus der Dozenten-App (Stand {_stand_txt(k.get('datum'))}; Kurse = letzte Kurse der Simulation, "
+                   "die Webseite der App kann wenige Minuten neuer sein). TWR und MWR = Total Gewinn in %, solange ausser dem "
+                   "Startkapital keine Ein- oder Auszahlungen erfolgen. Den Rang liefert die Schnittstelle nicht (andere Teams "
+                   "sind ausgeschlossen)." + (f" Ohne Tageskurs: {', '.join(map(str, k['unvollstaendig']))}." if k.get("unvollstaendig") else ""))
+    elif k["quelle_tracker"]:
         st.caption("* Liefert die Schnittstelle der Dozenten-App nicht direkt – gerechnet aus den Positionen der Dozenten-App und unserem "
                    "Tracker (Einstand gleitend inkl. Marchzins). Stimmt der Tracker mit der Transaktionsliste überein (Reiter «Abgleich & "
                    "Kurse»), sind die Werte gleich wie in der Dozenten-App." + ("" if k["rang"] is not None else " Rang: nicht über die Schnittstelle verfügbar."))
@@ -688,6 +713,17 @@ def _kopf_dozent(ctx, ant: dict, team: dict, pi: dict | None, perf: pd.DataFrame
     st.caption("Benchmark = Strategie des Dozenten: 50 % S&P 500 und 50 % US-Treasuries. «Vor der Benchmark» heisst: unser Portfolio "
                "hat im Zeitraum mehr Rendite gebracht als diese Mischung. Quelle: " + " / ".join(sorted(quelle)) + ".")
     st.write("")
+
+
+def _stand_txt(x) -> str:
+    """ISO-Zeit der App (UTC) → «03.12.2026 17:30» Schweizer Zeit."""
+    try:
+        t = pd.Timestamp(str(x))
+        if t.tzinfo is not None:
+            t = t.tz_convert("Europe/Zurich")
+        return f"{t:%d.%m.%Y %H:%M}"
+    except Exception:  # noqa: BLE001
+        return str(x or "–")
 
 
 def _kopf(team: dict, pi: dict | None, perf: pd.DataFrame):
@@ -1385,6 +1421,14 @@ def _tab_sektoren(ctx, sek, allok, pi):
                        "Ist aus Positionen (% Aktienteil)": ist_pos.get(s), "Unser Ziel (Sektorallokation)": uns,
                        "Index (S&P 500)": uz["index"].get(s)})
     d = pd.DataFrame(zeilen)
+    if sek is not None and "Ist (Dozenten-App)" in d.columns and d["Ist (Dozenten-App)"].notna().any():
+        # Update 39: die Dozenten-App rechnet Ist/Ziel in % des Gesamtvermögens → auf den Aktienteil umrechnen
+        for alt_, neu_ in (("Ist (Dozenten-App)", "Ist Dozenten-App (% Aktien)"), ("Ziel (Dozenten-App)", "Ziel Dozenten-App (% Aktien)")):
+            v = pd.to_numeric(d[alt_], errors="coerce")
+            d[neu_] = v / v.sum() * 100 if v.sum() else None
+        d = d.rename(columns={"Ist (Dozenten-App)": "Ist Dozenten-App (% Vermögen)", "Ziel (Dozenten-App)": "Ziel Dozenten-App (% Vermögen)"})
+        d = d[["Sektor", "Ist Dozenten-App (% Vermögen)", "Ziel Dozenten-App (% Vermögen)", "Ist Dozenten-App (% Aktien)",
+               "Ziel Dozenten-App (% Aktien)", "Ist aus Positionen (% Aktienteil)", "Unser Ziel (Sektorallokation)", "Index (S&P 500)"]]
     d = d.loc[:, [c for c in d.columns if c == "Sektor" or d[c].notna().any()]]
     st.markdown("##### Sektoren: Dozenten-App gegen unsere Sektorallokation")
     st.caption("Alle Werte in %. «Ist aus Positionen» und «Unser Ziel» beziehen sich auf den Aktienteil. Ob die Dozenten-App "
@@ -1593,7 +1637,7 @@ def _tab_benchmark(ctx, bm):
     t = S.gewichte_breit(lang, "sektor") if len(lang) else pd.DataFrame()
     idx = (ctx.sek_index or {}).get("gewichte") or C.SP500_GEWICHT
     if len(t):
-        sp = t.columns[0] if "Ist" not in t.columns else "Ist"
+        sp = "Wirksam (% Aktien)" if "Wirksam (% Aktien)" in t.columns else (t.columns[0] if "Ist" not in t.columns else "Ist")
         zeilen = []
         for s in C.SEKTOREN:
             v = t.loc[s, sp] if s in t.index else None
