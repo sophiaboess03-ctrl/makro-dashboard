@@ -844,11 +844,14 @@ def snapshot(lage: dict) -> dict:
         out["portfoliowert"] = round(t, 0)
     sim = lage.get("sim")
     if sim is not None and sim.get("b") is not None and sim.get("total"):
+      try:
         b, t = sim["b"], float(sim["total"])
         out["ist_simulation"] = (f"{de(b.loc[b['klasse'] == 'Aktie', 'wert'].sum() / t * 100, 3)} / "
                                  f"{de(b.loc[b['klasse'] == 'Treasury', 'wert'].sum() / t * 100, 3)} / "
                                  f"{de(float(sim['cash'] or 0) / t * 100, 3)}")
         out["wert_simulation"] = round(t, 0)
+      except Exception:  # noqa: BLE001
+        pass
     try:
         out["rote_indikatoren"] = int((r["status"]["ampel"] == L.ROT).sum())
         sz = r["szen"]
@@ -865,10 +868,17 @@ def alle_signale(lage: dict, s: dict, bekannt: set) -> list[dict]:
     out += signale_analysten(lage.get("aktien_liste") or [], lage.get("analysten"), lage["kurse"], s, bekannt)
     out += signale_watchlist(watchlist(lage["tabellen"].get("watchlist")), lage["kurse"], s, bekannt)
     sim = lage.get("sim")
+    ok_sim = False
     if sim is not None and sim.get("b") is not None and (sim.get("total") or 0) > 0:
-        out += signale_einhaltung_sim(lage, s, bekannt)
-        out += signale_sim_abgleich(lage, bekannt)
-    else:
+        try:                                   # Update 31.2: Fehler im Simulationsteil → Rückfall auf unseren Tracker
+            ein = signale_einhaltung_sim(lage, s, bekannt)
+            ein += signale_sim_abgleich(lage, bekannt)
+            out += ein
+            ok_sim = True
+        except Exception as e:  # noqa: BLE001
+            lage.setdefault("fehler", []).append(f"Simulationsportfolio FHGR nicht auswertbar ({type(e).__name__}: {str(e)[:120]}) "
+                                                 "– geprüft wurde unser Tracker.")
+    if not ok_sim:
         out += signale_einhaltung(lage, s, bekannt)
     out += signale_sektor_trigger(lage, bekannt)
     out += signale_ips_annahmen(lage, s, bekannt)

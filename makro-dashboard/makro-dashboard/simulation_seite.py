@@ -209,18 +209,20 @@ def _sim_aus(erg: dict) -> dict | None:
     if p is None:
         return None
     merk = erg.setdefault("_sim", {})
-    if "wert" in merk:
-        return merk["wert"]
+    sek_e, tr_e = st.session_state.get("_sim_tx_sektoren") or {}, st.session_state.get("_sim_tx_treasury") or {}
+    mk = f"wert{len(sek_e)}_{len(tr_e)}"
+    if mk in merk:
+        return merk[mk]
     try:
         pi = S.portfolio_info(p)
         tab = st.session_state.get("_sim_tx_sektoren") or {}
-        b = S.bestand_df(pi, None, sektor_ersatz=tab)
+        b = S.bestand_df(pi, None, sektor_ersatz=tab, treasury_ersatz=st.session_state.get("_sim_tx_treasury") or {})
         team = S.team_info((ant.get("team") or {}).get("daten"))
         total = pi.get("total")
         wert = dict(pi=pi, b=b, total=total, cash=pi.get("cash"), datum=pi.get("datum"), team=team) if total else None
     except Exception:  # noqa: BLE001
         wert = None
-    merk["wert"] = wert
+    merk[mk] = wert
     return wert
 
 
@@ -230,6 +232,7 @@ def seite(ctx, fred: dict | None = None, lade_kurse=None):
     try:                                   # Sektoren aus unseren Buchungen als Ersatz, falls die Dozenten-App keine liefert
         tx = PF.transaktionen(ctx.tabellen.get("transaktionen"))
         st.session_state["_sim_tx_sektoren"] = {str(t).upper().replace(".", "-"): s_ for t, s_ in zip(tx["ticker"], tx["sektor"]) if s_}
+        st.session_state["_sim_tx_treasury"] = S.treasury_ersatz_aus_tx(tx)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -284,11 +287,12 @@ def seite(ctx, fred: dict | None = None, lade_kurse=None):
     if sim is not None:
         sicher(lambda: _auf_einen_blick(ctx, sim), None)
 
-    reiter = st.tabs(["Positionen", "Taktik-Abgleich", "Sektoren", "Performance", "Abgleich & Startkurse", "KI-Analyse",
-                      "IPS & Erwartungen", "Benchmark", "Rohdaten"])
-    inhalte = [lambda: _tab_positionen(pi), lambda: _tab_taktik(ctx, sim, team, g("allokation")),
+    reiter = st.tabs(["Positionen", "Titel-Check", "Performance & Kennzahlen", "Taktik-Abgleich", "Sektoren", "Abgleich & Kurse",
+                      "KI-Analyse", "IPS & Erwartungen", "Benchmark", "Rohdaten"])
+    inhalte = [lambda: _tab_positionen(pi), lambda: _tab_titel(ctx, fred, lade_kurse),
+               lambda: _tab_leistung(ctx, fred, lade_kurse, perf_lang, g("performance")),
+               lambda: _tab_taktik(ctx, sim, team, g("allokation")),
                lambda: _tab_sektoren_neu(ctx, sim, g("sektoren"), g("allokation"), pi),
-               lambda: _tab_performance(perf_lang, g("performance")),
                lambda: _tab_abgleich_start(ctx, pi, team, g("performance")),
                lambda: _tab_ki(ctx, fred, lade_kurse), lambda: _tab_ips_erwartungen(ctx, g("ips"), g("erwartungen")),
                lambda: _tab_benchmark(ctx, g("benchmark")), lambda: _tab_rohdaten(erg)]
@@ -601,6 +605,24 @@ def _tab_sektoren_neu(ctx, sim: dict | None, sek, allok, pi):
         _tab_sektoren(ctx, sek, allok, pi)
 
 
+def _tab_titel(ctx, fred, lade_kurse):
+    import leistung as LS
+
+    if lade_kurse is None:
+        st.info("Titel-Check ist hier nicht verfügbar.")
+        return
+    LS.titel_check(ctx, fred if fred is not None else ctx.fred, lade_kurse, key="simtc")
+
+
+def _tab_leistung(ctx, fred, lade_kurse, perf_lang, perf):
+    import leistung as LS
+
+    if lade_kurse is not None:
+        LS.performance_bereich(ctx, fred if fred is not None else ctx.fred, lade_kurse, key="simperf")
+    with st.expander("Renditen laut Dozenten-App (Gesamtportfolio, Klassen, Sektoren, Titel)"):
+        _tab_performance(perf_lang, perf)
+
+
 def _tab_ki(ctx, fred, lade_kurse):
     import ki_portfolio as KP
 
@@ -612,9 +634,9 @@ def _tab_ki(ctx, fred, lade_kurse):
 
 def _tab_abgleich_start(ctx, pi, team, perf):
     _tab_abgleich(ctx, pi, team)
-    if pi:
-        st.divider()
-        _startkurse(ctx, pi, team, perf)
+    st.divider()
+    st.markdown("#### Kurse und Trades aus der Transaktionsliste der Dozenten-App übernehmen")
+    import_bereich(ctx, key="sim_imp")
     st.divider()
     _rueckgaengig_bereich(ctx)
 
@@ -635,34 +657,56 @@ MARKE_KURS_ALT = f"Kurs an {NAME} angeglichen (vorher "
 MARKE_BUCHUNG = f"Nachgebucht aus dem {NAME}"
 
 
+MARKE_STUECK = f"Stück an {NAME} angeglichen (vorher "
+MARKE_TAG = f"Handelstag laut {NAME} (vorher "
+MARKE_STORNO = f"Storniert beim Abgleich mit dem {NAME}"
+
+
+def _erstes(notiz: str, marke: str) -> str | None:
+    m = re.search(re.escape(marke) + r"([^)]*)\)", notiz)          # erste Änderung = ursprünglicher Wert
+    return m.group(1).strip() if m else None
+
+
+def _notiz_vorher(notiz: str) -> str:
+    """Notiz ohne die Zusätze aus der Dozenten-App (alles ab dem ersten Zusatz, Trade-IDs entfernt)."""
+    pos = [notiz.find(m) for m in (MARKE_KURS_ALT, MARKE_STUECK, MARKE_TAG, MARKE_STORNO) if m in notiz]
+    n = notiz[:min(pos)] if pos else notiz
+    return re.sub(r"\s*\[TR-[A-Za-z0-9-]+\]", "", n).strip(" ·")
+
+
 def rueckgaengig_liste(tabellen: dict) -> pd.DataFrame:
-    """Alle aktiven Änderungen, die «Startkurse übernehmen» bzw. «Buchen» geschrieben haben (Update 31), mit dem Zustand
-    davor. Spalten: id, aktion, ticker, klasse, menge, kurs_jetzt, kurs_vorher, betrag_jetzt, betrag_vorher, auffaellig."""
+    """Alle Änderungen aus der Dozenten-App (Startkurse übernehmen, Buchen, Import der Transaktionsliste), mit dem Zustand
+    davor. Spalten: id, aktion, ticker, klasse, menge, kurs_jetzt, kurs_vorher, menge_vorher, datum_vorher, betrag_jetzt,
+    betrag_vorher, auffaellig."""
     roh = tabellen.get("transaktionen")
-    spalten = ["id", "aktion", "ticker", "klasse", "menge", "kurs_jetzt", "kurs_vorher", "betrag_jetzt", "betrag_vorher", "auffaellig"]
+    spalten = ["id", "aktion", "ticker", "klasse", "menge", "kurs_jetzt", "kurs_vorher", "menge_vorher", "datum_vorher",
+               "betrag_jetzt", "betrag_vorher", "auffaellig"]
     if roh is None or roh.empty:
         return pd.DataFrame(columns=spalten)
     d = roh.sort_values("zeit").drop_duplicates("id", keep="last")
-    d = d[~d["storniert"].astype(str).str.strip().isin(["1", "1.0", "True"])]
     zeilen = []
     for _, r in d.iterrows():
         notiz = str(r.get("notiz") or "")
+        storno = str(r.get("storniert")).strip() in ("1", "1.0", "True")
         menge, kurs = S.zahl(r["menge"]) or 0.0, S.zahl(r["kurs"]) or 0.0
         f = 100 if str(r["klasse"]) == "Treasury" else 1
-        if MARKE_KURS_ALT in notiz:
-            m = re.search(re.escape(MARKE_KURS_ALT) + r"([^)]*)\)", notiz)          # erste Angleichung = ursprünglicher Kurs
-            vorher = S.zahl(m.group(1)) if m else None
-            if vorher is None:
+        basis = dict(id=r["id"], ticker=r["ticker"], klasse=r["klasse"], menge=menge, kurs_jetzt=kurs, kurs_vorher=None,
+                     menge_vorher=None, datum_vorher=None, betrag_jetzt=menge * kurs / f, auffaellig=False)
+        if storno:
+            if MARKE_STORNO in notiz:
+                zeilen.append(dict(basis, aktion="Storno aufheben", betrag_vorher=menge * kurs / f, betrag_jetzt=0.0))
+            continue
+        kv = S.zahl(_erstes(notiz, MARKE_KURS_ALT)) if MARKE_KURS_ALT in notiz else None
+        mv = S.zahl(_erstes(notiz, MARKE_STUECK)) if MARKE_STUECK in notiz else None
+        dv = _erstes(notiz, MARKE_TAG) if MARKE_TAG in notiz else None
+        if kv is not None or mv is not None or dv:
+            k0, m0 = kv if kv is not None else kurs, mv if mv is not None else menge
+            if abs(k0 - kurs) < 1e-9 and abs(m0 - menge) < 1e-9 and not dv:
                 continue
-            if abs(vorher - kurs) < 1e-9:
-                continue
-            zeilen.append(dict(id=r["id"], aktion="Kurs zurücksetzen", ticker=r["ticker"], klasse=r["klasse"], menge=menge,
-                               kurs_jetzt=kurs, kurs_vorher=vorher, betrag_jetzt=menge * kurs / f, betrag_vorher=menge * vorher / f,
-                               auffaellig=not (0.6 <= (kurs / vorher if vorher else 0) <= 1.6)))
+            zeilen.append(dict(basis, aktion="Zurücksetzen", kurs_vorher=kv, menge_vorher=mv, datum_vorher=dv,
+                               betrag_vorher=m0 * k0 / f, auffaellig=bool(kv) and not (0.6 <= (kurs / kv) <= 1.6)))
         elif notiz.startswith(MARKE_BUCHUNG):
-            zeilen.append(dict(id=r["id"], aktion="Buchung stornieren", ticker=r["ticker"], klasse=r["klasse"], menge=menge,
-                               kurs_jetzt=kurs, kurs_vorher=None, betrag_jetzt=menge * kurs / f, betrag_vorher=0.0,
-                               auffaellig=False))
+            zeilen.append(dict(basis, aktion="Buchung stornieren", betrag_vorher=0.0))
     return pd.DataFrame(zeilen, columns=spalten)
 
 
@@ -676,11 +720,17 @@ def rueckgaengig_zeilen(tabellen: dict, ids: list, person: str) -> list[dict]:
             continue
         z = {c: _leer(v) for c, v in d.loc[i].to_dict().items()}
         a = liste.loc[i]
-        if a["aktion"] == "Kurs zurücksetzen":
-            notiz = str(z.get("notiz") or "")
-            k = notiz.find(MARKE_KURS)
-            notiz = notiz[:k] if k >= 0 else notiz[: notiz.find(MARKE_KURS_ALT)] if MARKE_KURS_ALT in notiz else notiz
-            z.update(zeit=jetzt(), person=person, kurs=a["kurs_vorher"], notiz=notiz.strip(), storniert="")
+        notiz = str(z.get("notiz") or "")
+        if a["aktion"] == "Zurücksetzen":
+            if a["kurs_vorher"] is not None and pd.notna(a["kurs_vorher"]):
+                z["kurs"] = a["kurs_vorher"]
+            if a["menge_vorher"] is not None and pd.notna(a["menge_vorher"]):
+                z["menge"] = a["menge_vorher"]
+            if a["datum_vorher"]:
+                z["datum"] = pd.to_datetime(a["datum_vorher"], dayfirst=True).date().isoformat()
+            z.update(zeit=jetzt(), person=person, notiz=_notiz_vorher(notiz), storniert="")
+        elif a["aktion"] == "Storno aufheben":
+            z.update(zeit=jetzt(), person=person, notiz=_notiz_vorher(notiz), storniert="")
         else:
             z.update(zeit=jetzt(), person=person, storniert="1")
         out.append(z)
@@ -705,13 +755,14 @@ def _rueckgaengig_bereich(ctx, oben: bool = False):
                  f"{len(liste)} Änderungen aus der Dozenten-App zurückgesetzt (Kurse auf den Wert davor, nachgebuchte Positionen "
                  f"storniert) – nichts wird gelöscht.", icon=":material/error:")
     else:
-        st.markdown("##### 3 · Änderungen aus der Dozenten-App rückgängig machen")
-        st.caption("Setzt angeglichene Kaufkurse auf den Wert davor zurück und storniert nachgebuchte Positionen "
-                   "(neue Version bzw. Storno, nichts wird gelöscht).")
+        st.markdown("##### Änderungen aus der Dozenten-App rückgängig machen")
+        st.caption("Setzt angeglichene Kurse, Stückzahlen und Handelstage auf den Wert davor zurück, storniert nachgebuchte "
+                   "Positionen und hebt Stornos aus dem Abgleich auf (neue Version, nichts wird gelöscht).")
     anz = pd.DataFrame({"Aktion": liste["aktion"], "Titel": liste["ticker"], "Klasse": liste["klasse"],
                         "Stück/Nominal": liste["menge"].map(lambda x: ui.de(x, 0)),
                         "Kurs jetzt": liste["kurs_jetzt"].map(lambda x: ui.de(x, 4)),
                         "Kurs davor": liste["kurs_vorher"].map(lambda x: "–" if x is None or pd.isna(x) else ui.de(x, 4)),
+                        "Stück davor": liste["menge_vorher"].map(lambda x: "–" if x is None or pd.isna(x) else ui.de(x, 0)),
                         "Betrag jetzt USD": liste["betrag_jetzt"].map(lambda x: ui.de(x, 0)),
                         "Betrag davor USD": liste["betrag_vorher"].map(lambda x: ui.de(x, 0)),
                         "Auffällig": liste["auffaellig"].map(lambda x: "ja" if x else "")})
@@ -724,6 +775,95 @@ def _rueckgaengig_bereich(ctx, oben: bool = False):
         zeilen = rueckgaengig_zeilen(ctx.tabellen, liste["id"].tolist(), ctx.person)
         if zeilen:
             ctx.speichern("transaktionen", zeilen, f"{len(zeilen)} Änderung(en) aus der Dozenten-App rückgängig gemacht.")
+
+
+def import_bereich(ctx, key: str = "imp"):
+    """Transaktionsliste der Dozenten-App (CSV) hochladen → Kurse, Stückzahlen und Handelstage in unserem Tracker angleichen,
+    fehlende Trades nachbuchen (Update 31.2). Auf der Seite Portfolio (Reiter Transaktionen) und hier."""
+    import dozent_import as DI
+
+    st.markdown("Die Dozenten-App exportiert alle Trades mit dem **tatsächlichen Ausführungskurs** (Datei "
+                "«transaktionen-T3-….csv»). Damit rechnet unser Tracker mit genau denselben Kursen und Stückzahlen.")
+    datei = st.file_uploader("Transaktionsliste der Dozenten-App (CSV)", type=["csv", "txt"], key=f"{key}_datei")
+    if datei is None:
+        return
+    try:
+        dz, hinweise = DI.lesen(datei.getvalue())
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Datei nicht lesbar: {e}")
+        return
+    for h in hinweise:
+        st.caption(h)
+    roh = ctx.tabellen.get("transaktionen")
+    roh = roh if roh is not None else pd.DataFrame()
+    tx = PF.transaktionen(roh)
+    plan = DI.abgleich(dz, tx)
+    n = plan["aktion"].value_counts().to_dict()
+    c = st.columns(4)
+    c[0].metric("Trades in der Liste", len(dz), f"{dz['datum'].min():%d.%m.} – {dz['datum'].max():%d.%m.%Y}" if len(dz) else None,
+                delta_color="off")
+    c[1].metric("Stimmen schon", n.get("gleich", 0))
+    c[2].metric("Anpassen", n.get("anpassen", 0), "Kurs, Stück oder Tag anders", delta_color="off")
+    c[3].metric("Neu buchen", n.get("neu", 0), f"{n.get('nur bei uns', 0)} nur bei uns" if n.get("nur bei uns") else None,
+                delta_color="off")
+    if not len(plan) or set(plan["aktion"]) <= {"gleich"}:
+        st.success("Unser Tracker stimmt mit der Transaktionsliste überein.", icon=":material/check_circle:")
+        return
+    sektoren_sim = {}
+    sim = sim_bestand(abrufen=False)
+    if sim is not None:
+        sektoren_sim = {str(t).upper(): s_ for t, s_ in zip(sim["b"]["ticker"], sim["b"]["sektor"]) if s_}
+    sektor_tx = {str(t).upper(): s_ for t, s_ in zip(tx["ticker"], tx["sektor"]) if s_} if len(tx) else {}
+    zeige = plan[plan["aktion"] != "gleich"].copy()
+    zeige["Sektor"] = [("" if k == "Treasury" else sektor_tx.get(str(t).upper()) or sektoren_sim.get(str(t).upper(), ""))
+                       for k, t in zip(zeige["klasse"], zeige["titel"])]
+    ed_df = pd.DataFrame({
+        "übernehmen": zeige["aktion"].isin(["anpassen", "neu"]),
+        "Aktion": zeige["aktion"].map({"anpassen": "Anpassen", "neu": "Neu buchen", "nur bei uns": "Nur bei uns (stornieren?)"}),
+        "Titel": zeige["titel"], "Klasse": zeige["klasse"], "Art": zeige["art"],
+        "Tag Dozent": zeige["datum"].map(lambda x: f"{x:%d.%m.%Y}" if pd.notna(x) else ""),
+        "Tag bei uns": zeige["datum_uns"].map(lambda x: f"{x:%d.%m.%Y}" if x is not None and pd.notna(x) else ""),
+        "Stück Dozent": zeige["stueck"], "Stück bei uns": zeige["stueck_uns"],
+        "Kurs Dozent": zeige["preis"], "Kurs bei uns": zeige["preis_uns"],
+        "Abweichung Kurs %": [((u / d_ - 1) * 100) if d_ and u is not None and pd.notna(u) else None
+                              for d_, u in zip(zeige["preis"], zeige["preis_uns"])],
+        "Sektor": zeige["Sektor"],
+    })
+    ed_df.loc[zeige["aktion"].values == "nur bei uns", "übernehmen"] = False
+    st.caption("«Anpassen» setzt Kurs, Stück und Handelstag unserer Buchung auf die Werte der Dozenten-App (neue Version, der alte "
+               "Wert steht in der Notiz). «Neu buchen» erfasst Trades, die bei uns fehlen. «Nur bei uns» sind Buchungen im gleichen "
+               "Zeitraum ohne Gegenstück in der Liste – nur stornieren, wenn sie wirklich nicht stattgefunden haben. Alles lässt sich "
+               "unten mit «rückgängig machen» zurücknehmen.")
+    ed = st.data_editor(ed_df, hide_index=True, width="stretch", key=f"{key}_ed", height=min(38 + 35 * len(ed_df), 560),
+                        disabled=[c_ for c_ in ed_df.columns if c_ not in ("übernehmen", "Sektor")],
+                        column_config={"Sektor": st.column_config.SelectboxColumn(options=[""] + C.SEKTOREN),
+                                       "Kurs Dozent": st.column_config.NumberColumn(format="%.4f"),
+                                       "Kurs bei uns": st.column_config.NumberColumn(format="%.4f"),
+                                       "Abweichung Kurs %": st.column_config.NumberColumn(format="%.3f"),
+                                       "Stück Dozent": st.column_config.NumberColumn(format="%.0f"),
+                                       "Stück bei uns": st.column_config.NumberColumn(format="%.0f")})
+    o1, o2 = st.columns(2)
+    mit_stueck = o1.checkbox("Stückzahlen ebenfalls angleichen", value=True, key=f"{key}_stk")
+    mit_datum = o2.checkbox("Handelstag ebenfalls angleichen", value=True, key=f"{key}_tag")
+    wahl = [i for i in range(len(ed_df)) if bool(ed.iloc[i]["übernehmen"])]
+    fehlt_sektor = [ed.iloc[i]["Titel"] for i in wahl if zeige.iloc[i]["aktion"] == "neu" and zeige.iloc[i]["klasse"] == "Aktie"
+                    and not ed.iloc[i]["Sektor"]]
+    if fehlt_sektor:
+        st.warning("Sektor fehlt bei: " + ", ".join(map(str, fehlt_sektor)) + " – bitte in der Tabelle wählen (sonst «Sektor unbekannt» "
+                   "im Monitoring).", icon=":material/warning:")
+    if st.button(f"In unser Portfolio übernehmen ({len(wahl)})", type="primary", icon=":material/sync:", key=f"{key}_los",
+                 disabled=ctx.nur_lesen or not wahl):
+        sel = zeige.iloc[wahl]
+        sektor_von = {str(ed.iloc[i]["Titel"]): ed.iloc[i]["Sektor"] for i in wahl if ed.iloc[i]["Sektor"]}
+        storno = set(sel.loc[sel["aktion"] == "nur bei uns", "id"])
+        zeilen = DI.zeilen_bauen(sel, roh, tx, ctx.person, jetzt(), (uuid.uuid4().hex[:10] for _ in range(len(sel) + 1)),
+                                 sektor_von=sektor_von, mit_stueck=mit_stueck, mit_datum=mit_datum, storno_ids=storno)
+        ohne_kupon = [z["ticker"] for z in zeilen if z.get("klasse") == "Treasury" and not z.get("kupon") and "Nachgebucht" in str(z.get("notiz"))]
+        if ohne_kupon:
+            st.info("Hinweis: Für " + ", ".join(ohne_kupon) + " fehlen Kupon und Fälligkeit – auf der Seite Portfolio → Transaktionen "
+                    "nachtragen, sonst kann der Tracker die Treasury nicht bewerten.")
+        if zeilen:
+            ctx.speichern("transaktionen", zeilen, f"{len(zeilen)} Transaktion(en) aus der Liste der Dozenten-App übernommen.")
 
 
 def _startkurse(ctx, pi: dict, team: dict, perf):

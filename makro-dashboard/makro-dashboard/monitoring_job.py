@@ -83,7 +83,7 @@ def simulation_laden(sp500: dict, tabellen: dict) -> tuple[dict | None, str | No
         pi = S.portfolio_info(p)
         tx = P.transaktionen(tabellen.get("transaktionen"))
         ersatz = {str(t).upper().replace(".", "-"): s for t, s in zip(tx["ticker"], tx["sektor"]) if s} if len(tx) else {}
-        b = S.bestand_df(pi, sp500, sektor_ersatz=ersatz)
+        b = S.bestand_df(pi, sp500, sektor_ersatz=ersatz, treasury_ersatz=S.treasury_ersatz_aus_tx(tx))
         if not pi.get("total"):
             return None, "Simulationsportfolio FHGR: Gesamtvermögen nicht erkannt – geprüft wurde unser Tracker."
         return dict(pi=pi, b=b, total=pi["total"], cash=pi["cash"], datum=pi.get("datum")), None

@@ -493,6 +493,15 @@ def seite_portfolio(ctx, fred: dict, lade_kurse, markt_tab: pd.DataFrame | None)
             st.caption("Performance und Risiko erscheinen nach der ersten Transaktion.")
 
     with t4:
+        with st.expander("Kurse und Trades aus der Transaktionsliste der Dozenten-App übernehmen (CSV)",
+                         icon=":material/sync:"):     # Update 31.2
+            try:
+                import simulation_seite as SIMS
+
+                SIMS.import_bereich(ctx, key="pf_imp")
+                SIMS._rueckgaengig_bereich(ctx)
+            except Exception as e:  # noqa: BLE001
+                st.warning(f"Import nicht verfügbar: {e}")
         _formular(ctx, fred, lade_kurse)
         roh = tab.get("transaktionen")
         if roh is not None and not roh.empty:

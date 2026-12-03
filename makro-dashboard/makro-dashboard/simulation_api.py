@@ -590,7 +590,30 @@ def portfolio_info(p) -> dict:
                 anzahl=len(pos))
 
 
-def bestand_df(pi: dict, sp500: dict | None = None, heute: pd.Timestamp | None = None, sektor_ersatz: dict | None = None) -> pd.DataFrame:
+def treasury_ersatz_aus_tx(tx: pd.DataFrame) -> dict:
+    """{ISIN: (Kupon, Fälligkeit)} aus unseren Transaktionen – für Treasuries, die die Dozenten-App nur per CUSIP bezeichnet."""
+    out = {}
+    if tx is None or not len(tx):
+        return out
+    for _, t in tx[tx["klasse"] == "Treasury"].iterrows():
+        m = ISIN_RE.search(f"{t['ticker']} {t['name']}")
+        if m and pd.notna(t.get("kupon")) and pd.notna(t.get("faelligkeit")):
+            out[m.group(1)] = (float(t["kupon"]), pd.Timestamp(t["faelligkeit"]))
+    return out
+
+
+def isin_aus_symbol(t: str) -> str | None:
+    """«T912810FB9» oder «912810FB9» (CUSIP) → ISIN."""
+    m = re.fullmatch(r"T?([0-9]{3}[0-9A-Z]{5}[0-9])", str(t or "").strip().upper())
+    if not m:
+        return None
+    from analyse import isin_aus_cusip
+
+    return isin_aus_cusip(m.group(1)) or None
+
+
+def bestand_df(pi: dict, sp500: dict | None = None, heute: pd.Timestamp | None = None, sektor_ersatz: dict | None = None,
+               treasury_ersatz: dict | None = None) -> pd.DataFrame:
     """Positionen des Simulationsportfolios im Format von portfolio.bewerte (für Monitoring-Regeln und Sektorprüfung):
     klasse ('Aktie'/'Treasury'), ticker (BRK-B statt BRK.B), name, sektor (Namen des Dashboards), menge, kurs, wert,
     restlaufzeit, duration, kupon, faelligkeit."""
@@ -611,22 +634,28 @@ def bestand_df(pi: dict, sp500: dict | None = None, heute: pd.Timestamp | None =
         wert = r["wert"] if r["wert"] is not None and not pd.isna(r["wert"]) else None
         if wert is None and r["stueck"] is not None and r["kurs"] is not None:
             wert = r["stueck"] * r["kurs"] / (100 if kl == "Treasury" else 1)
-        T = dur = None
-        if kl == "Treasury" and r.get("faelligkeit") is not None and not pd.isna(r.get("faelligkeit")):
-            T = max(0.0, (pd.Timestamp(r["faelligkeit"]) - heute).days / 365.25)
+        T = dur = float("nan")
+        isin = _text(r.get("isin"))
+        kupon, faellig = r.get("kupon"), r.get("faelligkeit")
+        if kl == "Treasury":
+            isin = isin if isin and ISIN_RE.fullmatch(isin) else (isin_aus_symbol(r["ticker"]) or isin_aus_symbol(r["name"]) or isin)
+            if (kupon is None or pd.isna(kupon) or faellig is None or pd.isna(faellig)) and isin and isin in (treasury_ersatz or {}):
+                kupon, faellig = treasury_ersatz[isin]
+        if kl == "Treasury" and faellig is not None and not pd.isna(faellig):
+            T = max(0.0, (pd.Timestamp(faellig) - heute).days / 365.25)
             kp = treasury_kurs_prozent(r)
-            if T > 0 and kp and r.get("kupon") is not None:
+            if T > 0 and kp and kupon is not None and not pd.isna(kupon):
                 try:
-                    y = P.rendite(float(r["kupon"]), T, kp)
-                    dur = P.mod_duration(float(r["kupon"]), T, y)
+                    y = P.rendite(float(kupon), T, kp)
+                    dur = float(P.mod_duration(float(kupon), T, y))
                 except Exception:  # noqa: BLE001
-                    dur = None
+                    dur = float("nan")
         name = r["name"] or t
-        if kl == "Treasury" and r.get("isin") and str(r["isin"]) not in str(name):
-            name = f"{name} – {r['isin']}"
+        if kl == "Treasury" and isin and str(isin) not in str(name):
+            name = f"{name} – {isin}"
         zeilen.append(dict(klasse=kl, ticker=t, name=name, sektor=sek or "", menge=r["stueck"], kurs=r["kurs"],
-                           wert=float(wert or 0.0), restlaufzeit=T, duration=dur, kupon=r.get("kupon"),
-                           faelligkeit=r.get("faelligkeit"), isin=r.get("isin")))
+                           wert=float(wert or 0.0), restlaufzeit=T, duration=dur, kupon=kupon,
+                           faelligkeit=faellig, isin=isin))
     return pd.DataFrame(zeilen, columns=["klasse", "ticker", "name", "sektor", "menge", "kurs", "wert", "restlaufzeit", "duration",
                                          "kupon", "faelligkeit", "isin"])
 
@@ -888,7 +917,7 @@ def titel_schluessel(klasse, ticker, name, isin=None) -> str:
         i = isin if isinstance(isin, str) and ISIN_RE.fullmatch(isin or "") else None
         if not i:
             m = ISIN_RE.search(f"{ticker} {name}")
-            i = m.group(1) if m else None
+            i = m.group(1) if m else (isin_aus_symbol(ticker) or isin_aus_symbol(name))
         return "T:" + (i or norm(name or ticker))
     return "A:" + _ticker_norm(ticker or name)
 
