@@ -280,7 +280,11 @@ def seite(ctx, fred: dict | None = None, lade_kurse=None):
     sim = sicher(lambda: _sim_aus(erg), None)
     perf_lang = sicher(lambda: S.renditen_lang(g("performance")), pd.DataFrame()) if g("performance") is not None else pd.DataFrame()
     perf_pf = sicher(lambda: S.renditen_breit(perf_lang, "Portfolio"), pd.DataFrame()) if len(perf_lang) else pd.DataFrame()
-    sicher(lambda: _kopf(team, pi, perf_pf), None)
+    try:
+        _kopf_dozent(ctx, ant, team, pi, perf_pf, fred, lade_kurse)
+    except Exception as e:  # noqa: BLE001
+        st.caption(f"Kennzahlen nicht vollständig auswertbar ({type(e).__name__}).")
+        sicher(lambda: _kopf(team, pi, perf_pf), None)
 
     hb = sicher(lambda: handlungsbedarf(ctx, sim, g("allokation")), {"liste": [], "fehler": "nicht auswertbar"})
     _zeige_handlungsbedarf(hb)
@@ -452,6 +456,238 @@ def _auf_einen_blick(ctx, sim: dict):
         ui.zeige(fig)
         st.caption(f"Grün = innerhalb ±0,5 Pp., gelb bis ±1 Pp., rot darüber · {p['n'][L.GRUEN]}/11 Sektoren eingehalten · "
                    f"Aktienquote {ui.de(p['quote'], 2)} % (Taktik {ui.de(alloc['aktien'], 2)} %)")
+
+
+def _farbig(x, txt: str) -> str:
+    if x is None or pd.isna(x) or abs(float(x)) < 1e-9:
+        return txt
+    return f"<span style='color:{GRUEN if x > 0 else ROT}'>{txt}</span>"
+
+
+def _usd_v(x, d: int = 2) -> str:
+    return "–" if x is None or pd.isna(x) else ui.de(float(x), d, True)
+
+
+def kennzahlen_dozent(ctx, ant: dict, team: dict, pi: dict | None, perf: pd.DataFrame) -> dict:
+    """Kennzahlen wie in der Dozenten-App («Portfolio»-Kachel). Felder der App haben Vorrang; was die Schnittstelle nicht
+    liefert, wird aus den Positionen bzw. unserem Tracker gerechnet (Schlüssel «quelle_tracker» nennt diese Felder)."""
+    p = (ant.get("portfolio") or {}).get("daten")
+    alle = {k: (ant.get(k) or {}).get("daten") for k in ("portfolio", "performance", "team", "allokation")}
+
+    def feld(*namen):
+        for k in ("portfolio", "performance", "team", "allokation"):
+            v = S.finde_tief(alle[k], [S.norm(n) for n in namen])
+            if v is not None:
+                return v
+        return None
+    tracker = set()
+    total = pi.get("total") if pi else None
+    pos = pi["positionen"] if pi else pd.DataFrame(columns=["klasse", "wert", "tag_usd"])
+    aktien = float(pos.loc[pos["klasse"] == "Aktie", "wert"].sum()) if len(pos) else 0.0
+    anleihen = float(pos.loc[pos["klasse"] == "Treasury", "wert"].sum()) if len(pos) else 0.0
+    cash = pi.get("cash") if pi else None
+    einz = S.zahl(feld("einzahlungen", "einzahlung", "eingezahlt", "deposits", "einlagen")) or team.get("startkapital")
+    if einz is None:
+        einz, _ = PF._einstellungen(ctx.tabellen.get("einstellungen"))
+        tracker.add("einz")
+    heute = S.zahl(feld("tagesgewinn", "tagesgewinnusd", "gewinnheute", "heuteusd", "tagesveraenderung", "daypnl"))
+    if heute is None and pi is not None and pi.get("tag_usd") is not None:
+        heute = pi["tag_usd"]
+    heute_pct = S.zahl(feld("tagesgewinnprozent", "tagesgewinnpct", "tagesrendite", "renditeheute"))
+    if heute_pct is not None and abs(heute_pct) < 0.5:
+        heute_pct *= 100
+    if heute_pct is None and heute is not None and total:
+        heute_pct = heute / (total - heute) * 100 if total - heute else None
+    gewinn = total - einz if total is not None and einz else None
+    rang = S.zahl(feld("rang", "rank", "platz", "ranking", "rangteam"))
+    teams = S.zahl(feld("anzahlteams", "teams", "teamsgesamt", "vonteams"))
+    reserv = S.zahl(feld("reserviert", "davonreserviert", "reserved", "cashreserviert"))
+    real = S.zahl(feld("realisiert", "realisiertergewinn", "realisiertusd", "realized"))
+    zinsen = S.zahl(feld("zinsenundcoupons", "zinsenundkupons", "zinsen", "coupons", "kupons"))
+    wg_a = S.zahl(feld("wertgewinnaktienoffen", "wertgewinnaktien", "unrealisiertaktien"))
+    wg_t = S.zahl(feld("wertgewinnanleihenoffen", "wertgewinnanleihen", "unrealisiertanleihen"))
+    twr = S.zahl(feld("twr", "twrgesamtportfolio", "timeweightedreturn"))
+    mwr = S.zahl(feld("mwr", "mwrgesamtportfolio", "moneyweightedreturn", "irr"))
+    if None in (real, zinsen, wg_a, wg_t):
+        try:                                       # aus unserem Tracker (Einstand gleitend inkl. Marchzins)
+            tx = PF.transaktionen(ctx.tabellen.get("transaktionen"))
+            tpos, _, tr_real = PF.positionen(tx)
+            if real is None:
+                real, _ = tr_real, tracker.add("real")
+            if zinsen is None:
+                b = PF.bewerte(tpos, {}, ctx.fred, pd.Timestamp.today().normalize())
+                zinsen = float(b["kupons_erhalten"].sum()) if "kupons_erhalten" in b else 0.0
+                tracker.add("zinsen")
+            ein = {S.titel_schluessel(q["klasse"], q["ticker"], q["name"]): float(q["einstand"]) for q in tpos.values()}
+            for kl, name in (("Aktie", "wg_a"), ("Treasury", "wg_t")):
+                if (wg_a if name == "wg_a" else wg_t) is not None or not len(pos):
+                    continue
+                teil = pos[pos["klasse"] == kl]
+                w, e_ = 0.0, 0.0
+                for _, r in teil.iterrows():
+                    k = S.titel_schluessel(kl, r["ticker"], r["name"], r.get("isin"))
+                    if k in ein and pd.notna(r["wert"]):
+                        w += float(r["wert"])
+                        e_ += ein[k]
+                if e_:
+                    if name == "wg_a":
+                        wg_a = w - e_
+                    else:
+                        wg_t = w - e_
+                    tracker.add(name)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def r_(seite, per):
+        try:
+            v = perf.loc["Gesamtportfolio", (seite, per)]
+            return None if pd.isna(v) else float(v)
+        except (KeyError, TypeError, AttributeError):
+            return None
+    if twr is not None and abs(twr) < 0.5:
+        twr *= 100
+    if mwr is not None and abs(mwr) < 0.5:
+        mwr *= 100
+    if twr is None:
+        twr = r_("Composite", "Seit Start") if r_("Composite", "Seit Start") is not None else (gewinn / einz * 100 if gewinn is not None and einz else None)
+        tracker.add("twr")
+    if mwr is None:
+        mwr = gewinn / einz * 100 if gewinn is not None and einz else None
+        tracker.add("mwr")
+    return dict(total=total, einz=einz, heute=heute, heute_pct=heute_pct, gewinn=gewinn,
+                gewinn_pct=gewinn / einz * 100 if gewinn is not None and einz else None, rang=rang, teams=teams,
+                aktien=aktien, anleihen=anleihen, cash=cash, reserviert=reserv,
+                wertschriften=(total - cash) if total is not None and cash is not None else aktien + anleihen,
+                wg_a=wg_a, wg_t=wg_t, real=real, zinsen=zinsen, twr=twr, mwr=mwr, quelle_tracker=tracker,
+                datum=pi.get("datum") if pi else None)
+
+
+def _benchmark_vergleich(ctx, perf: pd.DataFrame, k: dict, fred, lade_kurse) -> dict:
+    """Rendite unseres Portfolios gegen die Benchmark (50 % S&P 500 / 50 % Treasuries): seit Start, Monat, heute.
+    Zuerst aus der Dozenten-App, sonst aus unserem Tracker (gleiche Benchmark wie im Dashboard)."""
+    out = {}
+    for per in ("Seit Start", "Monat", "Heute"):
+        try:
+            c, b = perf.loc["Gesamtportfolio", ("Composite", per)], perf.loc["Gesamtportfolio", ("Benchmark", per)]
+            if pd.notna(c) and pd.notna(b):
+                out[per] = (float(c), float(b), "Dozenten-App")
+        except (KeyError, TypeError, AttributeError):
+            pass
+    if "Seit Start" not in out and lade_kurse is not None:
+        ss = st.session_state
+        merk = ss.get("sim_bm_tracker")
+        heute = f"{pd.Timestamp.today():%Y-%m-%d}"
+        if not merk or merk[0] != heute:
+            try:
+                import leistung as LS
+
+                d = LS._realisiert(ctx, fred if fred is not None else ctx.fred, lade_kurse)
+                merk = (heute, d)
+                ss["sim_bm_tracker"] = merk
+            except Exception:  # noqa: BLE001
+                merk = (heute, None)
+        d = merk[1]
+        if d is not None and len(d["r_p"]):
+            rp, rb = d["r_p"], d["r_b"]
+            out.setdefault("Seit Start", (float((1 + rp).prod() - 1) * 100, float((1 + rb).prod() - 1) * 100, "unser Tracker"))
+            m0 = pd.Timestamp.today().normalize().replace(day=1)
+            pm, bm = rp[rp.index >= m0], rb[rb.index >= m0]
+            if len(pm):
+                out.setdefault("Monat", (float((1 + pm).prod() - 1) * 100, float((1 + bm).prod() - 1) * 100, "unser Tracker"))
+            out.setdefault("Heute", (float(rp.iloc[-1]) * 100, float(rb.iloc[-1]) * 100, "unser Tracker"))
+    return out
+
+
+def _kopf_dozent(ctx, ant: dict, team: dict, pi: dict | None, perf: pd.DataFrame, fred=None, lade_kurse=None):
+    """Kopf wie die Portfolio-Kachel der Dozenten-App, darunter der Vergleich mit der Benchmark."""
+    import html as _h
+
+    k = kennzahlen_dozent(ctx, ant, team, pi, perf)
+    stern = lambda n: "*" if n in k["quelle_tracker"] else ""  # noqa: E731
+    chip = lambda x, txt: (f"<span style='display:inline-block;padding:3px 10px;border-radius:999px;font-size:0.85rem;"  # noqa: E731
+                           f"font-weight:600;background:{(GRUEN if (x or 0) >= 0 else ROT)}1A;color:{GRUEN if (x or 0) >= 0 else ROT};"
+                           f"margin-right:6px'>{txt}</span>")
+    seit_chip = chip(k["gewinn_pct"], (ui.de(k["gewinn_pct"], 2, True) + " % seit Start") if k["gewinn_pct"] is not None else "– seit Start")
+    gross = (f"<div style='font-size:0.85rem;color:#556070'>Gesamtvermögen</div>"
+             f"<div style='font-size:2.5rem;font-weight:700;letter-spacing:-0.5px;line-height:1.15'>"
+             f"<span style='font-size:1rem;color:#6B7685;margin-right:6px'>USD</span>{ui.de(k['total'], 2) if k['total'] is not None else '–'}</div>"
+             f"<div style='margin-top:8px'>{seit_chip}"
+             + (chip(k['heute'], f"Heute {_usd_v(k['heute'])} USD ({ui.de(k['heute_pct'], 2, True)} %)") if k['heute'] is not None else "")
+             + "</div>")
+    karte = "background:#fff;border:1px solid #E3E8EF;border-radius:12px;padding:16px 20px"
+    if k["rang"] is not None:
+        c1, c2 = st.columns([3, 1])
+        c1.markdown(f"<div style='{karte}'>{gross}</div>", unsafe_allow_html=True)
+        c2.markdown(f"<div style='{karte};height:100%'><div style='font-size:0.85rem;color:#556070'>Rang</div>"
+                    f"<div style='font-size:2.5rem;font-weight:700'>{int(k['rang'])}.<span style='font-size:1rem;font-weight:400;color:#556070'>"
+                    f"{' von ' + str(int(k['teams'])) + ' Teams' if k['teams'] else ''}</span></div></div>", unsafe_allow_html=True)
+    else:
+        st.markdown(f"<div style='{karte}'>{gross}</div>", unsafe_allow_html=True)
+    # Aufteilung
+    t = k["total"] or (k["aktien"] + k["anleihen"] + (k["cash"] or 0))
+    if t:
+        a_, b_, c_ = k["aktien"] / t * 100, k["anleihen"] / t * 100, (k["cash"] or 0) / t * 100
+        st.markdown(
+            f"<div style='{karte};margin-top:12px'><div style='font-size:0.9rem;color:#3d4757;margin-bottom:8px'>Aufteilung: Aktien "
+            f"{ui.de(k['aktien'], 2)}, Anleihen {ui.de(k['anleihen'], 2)}, Cash {ui.de(k['cash'] or 0, 2)} (USD)</div>"
+            f"<div style='display:flex;height:12px;border-radius:6px;overflow:hidden;gap:2px'>"
+            f"<div style='width:{a_}%;background:#14325C'></div><div style='width:{b_}%;background:#7A9CC6'></div>"
+            f"<div style='width:{c_}%;background:#C9D6E8'></div></div>"
+            f"<div style='font-size:0.85rem;color:#556070;margin-top:8px'><span style='color:#14325C'>■</span> Aktien {ui.de(a_, 1)} % &nbsp; "
+            f"<span style='color:#7A9CC6'>■</span> Anleihen {ui.de(b_, 1)} % &nbsp; <span style='color:#C9D6E8'>■</span> Cash {ui.de(c_, 1)} %</div></div>",
+            unsafe_allow_html=True)
+        st.write("")
+    ui.kopf_kpis([("Cash (USD)", ui.de(k["cash"], 2) if k["cash"] is not None else "–", ""),
+                  ("Davon reserviert (USD)", ui.de(k["reserviert"], 2) if k["reserviert"] is not None else "–", ""),
+                  ("Wertschriften (USD)", ui.de(k["wertschriften"], 2), ""),
+                  ("Einzahlungen (USD)", ui.de(k["einz"], 2) + stern("einz") if k["einz"] else "–", "")])
+    ui.kopf_kpis([("Tagesgewinn (USD)", _farbig(k["heute"], _usd_v(k["heute"])), ""),
+                  ("Tagesgewinn (%)", _farbig(k["heute_pct"], _pct(k["heute_pct"], 2, True)), ""),
+                  ("Total Gewinn (USD)", _farbig(k["gewinn"], _usd_v(k["gewinn"])), ""),
+                  ("Total Gewinn (%)", _farbig(k["gewinn_pct"], _pct(k["gewinn_pct"], 2, True)), ""),
+                  ("Wertgewinn Aktien, offen (USD)", _farbig(k["wg_a"], _usd_v(k["wg_a"]) + stern("wg_a")), "")])
+    ui.kopf_kpis([("Wertgewinn Anleihen, offen (USD)", _farbig(k["wg_t"], _usd_v(k["wg_t"]) + stern("wg_t")), ""),
+                  ("Realisiert (USD)", _farbig(k["real"], _usd_v(k["real"]) + stern("real")), ""),
+                  ("Zinsen und Coupons (USD)", _farbig(k["zinsen"], (ui.de(k["zinsen"], 2) if k["zinsen"] is not None else "–") + stern("zinsen")), ""),
+                  ("TWR Gesamtportfolio", _farbig(k["twr"], _pct(k["twr"], 2, True) + stern("twr")), ""),
+                  ("MWR Gesamtportfolio", _farbig(k["mwr"], _pct(k["mwr"], 2, True) + stern("mwr")), "")])
+    if k["quelle_tracker"]:
+        st.caption("* Liefert die Schnittstelle der Dozenten-App nicht direkt – gerechnet aus den Positionen der Dozenten-App und unserem "
+                   "Tracker (Einstand gleitend inkl. Marchzins). Stimmt der Tracker mit der Transaktionsliste überein (Reiter «Abgleich & "
+                   "Kurse»), sind die Werte gleich wie in der Dozenten-App." + ("" if k["rang"] is not None else " Rang: nicht über die Schnittstelle verfügbar."))
+
+    # Benchmark-Vergleich
+    bv = _benchmark_vergleich(ctx, perf, k, fred, lade_kurse)
+    if not bv:
+        return
+    st.markdown("#### Wir gegen die Benchmark")
+    quelle = {q for _, _, q in bv.values()}
+    karten = []
+    for per, titel in (("Seit Start", "Seit Start"), ("Monat", "Diesen Monat"), ("Heute", "Heute")):
+        if per not in bv:
+            continue
+        c, b, _ = bv[per]
+        d = c - b
+        f = GRUEN if d >= 0 else ROT
+        satz = (f"Wir liegen <b style='color:{f}'>{ui.de(abs(d), 2)} Pp. {'vor' if d >= 0 else 'hinter'}</b> der Benchmark."
+                if abs(d) >= 0.005 else "Gleichauf mit der Benchmark.")
+        m = max(abs(c), abs(b), 0.01)
+        balken = lambda v, farbe: (f"<div style='display:flex;align-items:center;gap:8px;margin:3px 0'>"  # noqa: E731
+                                   f"<div style='flex:1;background:#F1F4F8;height:10px;border-radius:5px;position:relative'>"
+                                   f"<div style='position:absolute;left:50%;top:0;bottom:0;width:1px;background:#9AA5B5'></div>"
+                                   f"<div style='position:absolute;{'left:50%' if v >= 0 else f'right:50%'};width:{abs(v) / m * 50:.1f}%;"
+                                   f"top:0;bottom:0;background:{farbe};border-radius:5px'></div></div></div>")
+        karten.append(
+            f"<div style='{karte}'><div style='font-size:0.8rem;color:#556070;text-transform:uppercase;letter-spacing:0.4px'>{titel}</div>"
+            f"<div style='display:flex;justify-content:space-between;margin-top:8px'><span>Unser Portfolio</span>"
+            f"<b style='color:{GRUEN if c >= 0 else ROT}'>{ui.de(c, 2, True)} %</b></div>{balken(c, '#14325C')}"
+            f"<div style='display:flex;justify-content:space-between'><span>Benchmark</span><b>{ui.de(b, 2, True)} %</b></div>{balken(b, '#9AA5B5')}"
+            f"<div style='margin-top:8px;font-size:0.92rem'>{satz}</div></div>")
+    st.markdown(f"<div style='display:grid;grid-template-columns:repeat({len(karten)},minmax(0,1fr));gap:14px'>{''.join(karten)}</div>",
+                unsafe_allow_html=True)
+    st.caption("Benchmark = Strategie des Dozenten: 50 % S&P 500 und 50 % US-Treasuries. «Vor der Benchmark» heisst: unser Portfolio "
+               "hat im Zeitraum mehr Rendite gebracht als diese Mischung. Quelle: " + " / ".join(sorted(quelle)) + ".")
+    st.write("")
 
 
 def _kopf(team: dict, pi: dict | None, perf: pd.DataFrame):

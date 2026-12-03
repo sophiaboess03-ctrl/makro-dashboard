@@ -893,6 +893,24 @@ def renditen_breit(lang: pd.DataFrame, ebene: str) -> pd.DataFrame:
     return t
 
 
+def finde_tief(obj, namen: list[str]):
+    """Erster skalarer Wert irgendwo im JSON, dessen Feldname (normalisiert) einem der Namen entspricht – in der Reihenfolge
+    der Namen. Werte in Listen von Positionen werden übersprungen (nur Felder auf Objekt-Ebene)."""
+    if obj is None:
+        return None
+    treffer = {}
+    for pfad, v in blaetter(obj):
+        if any(isinstance(x, Item) for x in pfad):
+            continue
+        n = norm(pfad[-1])
+        if n in namen and n not in treffer and v is not None and v != "":
+            treffer[n] = v
+    for n in namen:
+        if n in treffer:
+            return treffer[n]
+    return None
+
+
 def kv_tabelle(obj) -> pd.DataFrame:
     """Alle skalaren Werte als Tabelle Feld | Wert (für IPS, Team, Rohdaten)."""
     zeilen = []
