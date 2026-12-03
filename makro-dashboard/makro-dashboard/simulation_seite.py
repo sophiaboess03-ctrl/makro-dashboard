@@ -291,9 +291,9 @@ def seite(ctx, fred: dict | None = None, lade_kurse=None):
     if sim is not None:
         sicher(lambda: _auf_einen_blick(ctx, sim), None)
 
-    reiter = st.tabs(["Positionen", "Titel-Check", "Performance & Kennzahlen", "Taktik-Abgleich", "Sektoren", "Abgleich & Kurse",
+    reiter = st.tabs(["Positionen", "Heatmap", "Titel-Check", "Performance & Kennzahlen", "Taktik-Abgleich", "Sektoren", "Abgleich & Kurse",
                       "KI-Analyse", "IPS & Erwartungen", "Benchmark", "Rohdaten"])
-    inhalte = [lambda: _tab_positionen(pi), lambda: _tab_titel(ctx, fred, lade_kurse),
+    inhalte = [lambda: _tab_positionen(pi), lambda: _tab_heatmap(ctx, fred, lade_kurse, sim), lambda: _tab_titel(ctx, fred, lade_kurse),
                lambda: _tab_leistung(ctx, fred, lade_kurse, perf_lang, g("performance")),
                lambda: _tab_taktik(ctx, sim, team, g("allokation")),
                lambda: _tab_sektoren_neu(ctx, sim, g("sektoren"), g("allokation"), pi),
@@ -848,6 +848,12 @@ def _tab_titel(ctx, fred, lade_kurse):
         st.info("Titel-Check ist hier nicht verfügbar.")
         return
     LS.titel_check(ctx, fred if fred is not None else ctx.fred, lade_kurse, key="simtc")
+
+
+def _tab_heatmap(ctx, fred, lade_kurse, sim):
+    import heatmap as HM
+
+    HM.bereich(ctx, fred if fred is not None else ctx.fred, lade_kurse, key="simhm", tc_key="simtc", sim=sim)
 
 
 def _tab_leistung(ctx, fred, lade_kurse, perf_lang, perf):

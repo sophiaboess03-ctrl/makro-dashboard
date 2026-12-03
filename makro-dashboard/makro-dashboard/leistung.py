@@ -371,6 +371,16 @@ def titel_daten(ctx, fred: dict, lade_kurse, hist: dict | None = None, beitrag: 
         z["rel_kauf"] = z["r_kauf"] - e_kauf if z["r_kauf"] is not None and e_kauf is not None else None
         r20, e20 = _r(s, 21), _r(se, 21)
         z["r20"], z["rel20"] = r20, (r20 - e20 if r20 is not None and e20 is not None else None)
+        # Update 36 (Heatmap): letzter Handelstag und 5 Tage, absolut und gegen den Sektor-ETF; Beiträge seit Kauf in USD
+        for n_, tg in (("1", 1), ("5", 5)):
+            ri, ei = _r(s, tg), _r(se, tg)
+            z[f"r{n_}"], z[f"rel{n_}"] = ri, (ri - ei if ri is not None and ei is not None else None)
+        z["e_kauf"] = e_kauf
+        z["menge"] = float(r["menge"]) if pd.notna(r.get("menge")) else None
+        z["einstand"] = float(r["einstand"]) if pd.notna(r.get("einstand")) else None
+        z["gv_usd"] = z["wert"] - z["einstand"] if z["einstand"] is not None else None
+        z["auswahl_usd"] = z["einstand"] * z["rel_kauf"] / 100 if z["einstand"] is not None and z["rel_kauf"] is not None else None
+        z["kaufdatum"] = kd
         if s is not None and len(s) >= 200:
             ma50, ma200 = float(s.iloc[-50:].mean()), float(s.iloc[-200:].mean())
             z["unter200"], z["ma50_unter_200"] = float(s.iloc[-1]) < ma200, ma50 < ma200
@@ -399,6 +409,8 @@ def titel_daten(ctx, fred: dict, lade_kurse, hist: dict | None = None, beitrag: 
                 pass
         zeilen.append(z)
     df = pd.DataFrame(zeilen)
+    df.attrs.update(total=total, kapital=kapital, stand=max((s.index[-1] for s in hist.values()), default=None),
+                    etf_r={e: {"1": _r(hist.get(e), 1), "5": _r(hist.get(e), 5), "20": _r(hist.get(e), 21)} for e in etfs + [A.SPX]})
     # Ersatz im Sektor: stärkster Titel desselben Sektors (1 Monat relativ), der selbst grün ist
     vorlauf = [titel_regeln(z)[0] for z in zeilen]
     df["_p0"] = vorlauf
@@ -411,7 +423,9 @@ def titel_daten(ctx, fred: dict, lade_kurse, hist: dict | None = None, beitrag: 
         p, gr, v = titel_regeln(z)
         out.append(dict(z, punkte=p, ampel="Rot" if p >= 3 else "Gelb" if p >= 1 else "Grün", begruendung="; ".join(gr) or "keine Auffälligkeiten",
                         vorschlag=v))
-    return pd.DataFrame(out)
+    erg = pd.DataFrame(out)
+    erg.attrs.update(df.attrs)
+    return erg
 
 
 def titel_check(ctx, fred: dict, lade_kurse, key: str = "tc"):

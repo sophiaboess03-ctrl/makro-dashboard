@@ -68,6 +68,10 @@ class Sammler:
     def balken(self, items: list[tuple[str, float, tuple]], einheit="", titel="", max_wert=None):
         self.bloecke.append(("balken", items, einheit, titel, max_wert))
 
+    def treemap(self, gruppen, titel: str = "", h: float = 120):
+        """Treemap (Update 36): gruppen = [(Gruppenname, [(Label, Grösse, RGB, Zeile 2), …]), …]."""
+        self.bloecke.append(("treemap", gruppen, titel, h))
+
     # --- PDF ---------------------------------------------------------------
     def _hoehe(self, b, pdf) -> float:
         """Grobe Höhe eines Blocks in mm (für Seitenumbrüche)."""
@@ -89,6 +93,8 @@ class Sammler:
             return (b[4] if len(b) > 4 and b[4] else 46 if self.quer else 58) + 16
         if art == "balken":
             return 5.2 * len(b[1]) + 12
+        if art == "treemap":
+            return b[3] + 10
         return 0.0
 
     def pdf(self) -> bytes:
@@ -105,7 +111,7 @@ class Sammler:
                     gruppe = 0.0
                     for b2 in self.bloecke[n_b:]:
                         gruppe += self._hoehe(b2, pdf)
-                        if b2[0] in ("tabelle", "linien", "balken", "kpis", "seite"):
+                        if b2[0] in ("tabelle", "linien", "balken", "kpis", "seite", "treemap"):
                             break
                     if gruppe > pdf.h - 18 - pdf.get_y() and gruppe < nutzbar:
                         pdf.add_page()
@@ -133,6 +139,8 @@ class Sammler:
                     B._linien(pdf, b[1], h=(b[4] if len(b) > 4 and b[4] else 46 if self.quer else 58), einheit=b[2], titel=b[3])
                 elif art == "balken":
                     _balken(pdf, b[1], b[2], b[3], b[4])
+                elif art == "treemap":
+                    _treemap(pdf, b[1], b[2], b[3])
             except Exception as e:  # noqa: BLE001 – ein kaputter Block soll das PDF nicht verhindern
                 B._text(pdf, f"(Abschnitt konnte nicht dargestellt werden: {type(e).__name__})", gross=7, farbe=B.MUTED)
         return bytes(pdf.output())
@@ -183,6 +191,112 @@ def _balken(pdf, items, einheit, titel, max_wert):
         pdf.line(null, pdf.get_y() - 5.2 * len(items), null, pdf.get_y())
     pdf.set_text_color(*B.INK)
     pdf.ln(2)
+
+
+def _schlechteste(reihe: list[float], kurz: float) -> float:
+    s = sum(reihe)
+    if s <= 0 or kurz <= 0:
+        return float("inf")
+    return max(max(kurz * kurz * r / (s * s), (s * s) / (kurz * kurz * r)) for r in reihe if r > 0)
+
+
+def squarify(werte: list[float], x: float, y: float, w: float, h: float) -> list[tuple[float, float, float, float]]:
+    """Rechtecke (x, y, b, h) für absteigend sortierte Werte – «squarified treemap» (Bruls, Huizing, van Wijk 2000):
+    Reihen entlang der kürzeren Seite, so lange das Seitenverhältnis der schlechtesten Kachel besser wird."""
+    total = sum(v for v in werte if v > 0)
+    if total <= 0 or w <= 0 or h <= 0:
+        return [(x, y, 0.0, 0.0) for _ in werte]
+    flaechen = [max(v, 0.0) * w * h / total for v in werte]
+    out: list = []
+    i = 0
+    while i < len(flaechen):
+        kurz = min(w, h)
+        reihe, j = [flaechen[i]], i + 1
+        while j < len(flaechen) and _schlechteste(reihe + [flaechen[j]], kurz) <= _schlechteste(reihe, kurz):
+            reihe.append(flaechen[j])
+            j += 1
+        s = sum(reihe)
+        if j >= len(flaechen):                       # letzte Reihe füllt den Rest ganz
+            s = max(s, 1e-12)
+        if w >= h:
+            bw = s / h if h else 0
+            yy = y
+            for a in reihe:
+                hh = a / bw if bw else 0
+                out.append((x, yy, bw, hh))
+                yy += hh
+            x, w = x + bw, w - bw
+        else:
+            bh = s / w if w else 0
+            xx = x
+            for a in reihe:
+                ww = a / bh if bh else 0
+                out.append((xx, y, ww, bh))
+                xx += ww
+            y, h = y + bh, h - bh
+        i = j
+    return out
+
+
+def _hell(c: tuple) -> bool:
+    r, g, b = c
+    return 0.299 * r + 0.587 * g + 0.114 * b > 150
+
+
+def _treemap(pdf, gruppen, titel: str, h: float):
+    """Treemap direkt im PDF: Gruppen (Sektoren) mit Kopfzeile, darin die Kacheln."""
+    gruppen = [(n, [k for k in kach if k[1] > 0]) for n, kach in gruppen]
+    gruppen = [(n, sorted(k, key=lambda z: -z[1])) for n, k in gruppen if k]
+    if not gruppen:
+        return
+    if pdf.get_y() + h + 10 > pdf.h - 18:
+        pdf.add_page()
+    if titel:
+        B._untertitel(pdf, titel)
+    x0, y0 = pdf.l_margin, pdf.get_y() + 1
+    w = pdf.w - pdf.l_margin - pdf.r_margin
+    gruppen.sort(key=lambda g: -sum(k[1] for k in g[1]))
+    rects = squarify([sum(k[1] for k in g[1]) for g in gruppen], x0, y0, w, h)
+    for (name, kach), (gx, gy, gw, gh) in zip(gruppen, rects):
+        kopf = 3.6 if gh > 12 and gw > 14 else 0.0
+        pdf.set_fill_color(*LINIE_HELL)
+        pdf.rect(gx, gy, gw, gh, style="F")
+        if kopf:
+            pdf.set_font("Helvetica", "B", 6.2)
+            pdf.set_text_color(*B.NAVY)
+            pdf.set_xy(gx + 0.8, gy + 0.2)
+            txt = B._t(name)
+            while txt and pdf.get_string_width(txt) > gw - 1.6:
+                txt = txt[:-1]
+            pdf.cell(gw - 1.6, 3.2, txt)
+        innen = squarify([k[1] for k in kach], gx + 0.4, gy + kopf + 0.4, gw - 0.8, gh - kopf - 0.8)
+        for (lab, _, farbe, z2), (kx, ky, kw, kh) in zip(kach, innen):
+            pdf.set_fill_color(*farbe)
+            pdf.set_draw_color(255, 255, 255)
+            pdf.set_line_width(0.35)
+            pdf.rect(kx, ky, kw, kh, style="FD")
+            if kw < 5 or kh < 3.2:
+                continue
+            gross = max(4.0, min(9.0, kw / max(len(lab), 2) * 2.2, kh * 1.6))
+            pdf.set_text_color(*((16, 24, 40) if _hell(farbe) else (255, 255, 255)))
+            pdf.set_font("Helvetica", "B", gross)
+            zeilen = [B._t(lab)]
+            if z2 and kh > gross * 0.75:
+                zeilen.append(B._t(z2))
+            zh = gross * 0.42
+            ytxt = ky + kh / 2 - zh * len(zeilen) / 2
+            for n_z, t in enumerate(zeilen):
+                pdf.set_font("Helvetica", "B" if n_z == 0 else "", gross if n_z == 0 else max(3.8, gross * 0.78))
+                while t and pdf.get_string_width(t) > kw - 0.8:
+                    t = t[:-1]
+                pdf.set_xy(kx, ytxt + n_z * zh)
+                pdf.cell(kw, zh, t, align="C")
+    pdf.set_line_width(0.2)
+    pdf.set_text_color(*B.INK)
+    pdf.set_y(y0 + h + 2)
+
+
+LINIE_HELL = (233, 236, 240)
 
 
 def knopf(ph, sammler: Sammler | None, key: str, dateiname: str | None = None):
