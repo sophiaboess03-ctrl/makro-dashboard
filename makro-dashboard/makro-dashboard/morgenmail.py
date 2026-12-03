@@ -176,7 +176,7 @@ def main():
     empf = [x.strip() for x in os.environ.get("MAIL_EMPFAENGER", "").split(",") if x.strip()]
     if not url or not token:
         sys.exit("SCRIPT_URL / SCRIPT_TOKEN fehlen.")
-    store = GoogleTabelleStore(url, token)
+    store = GoogleTabelleStore(url, token, timeout=120, versuche=4, pause=20)   # Update 33: Google antwortet morgens teils langsam
     if "--warnung" in sys.argv:
         print(warnung(store, os.environ.get("FRED_API_KEY") or None, os.environ.get("APP_URL") or None, empf,
                       bool(os.environ.get("DRY_RUN"))))

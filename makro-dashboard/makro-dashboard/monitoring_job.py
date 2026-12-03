@@ -236,7 +236,7 @@ def main():
     if not url or not token:
         sys.exit("SCRIPT_URL / SCRIPT_TOKEN fehlen.")
     modus = "tag" if "--tag" in sys.argv else "woche" if "--woche" in sys.argv else "sofort"
-    store = GoogleTabelleStore(url, token)
+    store = GoogleTabelleStore(url, token, timeout=120, versuche=4, pause=20)   # Update 33: Google antwortet morgens teils langsam
     for z in lauf(store, modus, os.environ.get("FRED_API_KEY") or None, (os.environ.get("APP_URL") or "").rstrip("/") or None,
                   bool(os.environ.get("DRY_RUN"))):
         print(z)

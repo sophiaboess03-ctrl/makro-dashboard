@@ -133,22 +133,30 @@ class GoogleTabelleStore:
 
     name = "Google-Tabelle"
 
-    def __init__(self, url: str, token: str, timeout: int = 45):
+    def __init__(self, url: str, token: str, timeout: int = 45, versuche: int = 2, pause: float = 1.5):
         self.url, self.token, self.timeout = url.strip(), token.strip(), timeout
+        self.versuche, self.pause = versuche, pause      # Update 33: automatische Läufe warten länger und versuchen es öfter
         if not self.url.startswith("https://script.google.com/"):
             raise SpeicherFehler("Die script_url muss mit https://script.google.com/ beginnen und auf /exec enden.")
         self._rufe({"aktion": "test"})
 
-    def _rufe(self, nutzlast: dict, versuche: int = 2) -> dict:
+    def _rufe(self, nutzlast: dict, versuche: int | None = None) -> dict:
         nutzlast = {**nutzlast, "token": self.token}
+        versuche = versuche or self.versuche
         letzter = None
         for versuch in range(versuche):
             try:
                 r = requests.post(self.url, data=json.dumps(nutzlast), headers={"Content-Type": "text/plain"},
                                   timeout=self.timeout, allow_redirects=True)
             except requests.RequestException as e:
-                letzter = SpeicherFehler(f"Google-Tabelle nicht erreichbar ({type(e).__name__}).")
-                time.sleep(1.5 * (versuch + 1))
+                letzter = SpeicherFehler(f"Google-Tabelle nicht erreichbar ({type(e).__name__}, {versuch + 1} Versuch(e) à "
+                                         f"{self.timeout} s).")
+                if versuch + 1 < versuche:
+                    time.sleep(self.pause * (versuch + 1))
+                continue
+            if r.status_code in (429, 500, 502, 503, 504) and versuch + 1 < versuche:   # Google kurz überlastet
+                letzter = SpeicherFehler(f"Google-Tabelle antwortet mit HTTP {r.status_code}.")
+                time.sleep(self.pause * (versuch + 1))
                 continue
             try:
                 antwort = r.json()

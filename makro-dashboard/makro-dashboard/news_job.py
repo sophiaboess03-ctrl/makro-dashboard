@@ -479,7 +479,7 @@ def main():
         sys.exit("SCRIPT_URL / SCRIPT_TOKEN fehlen.")
     ordner = sys.argv[sys.argv.index("--daten") + 1] if "--daten" in sys.argv else "_daten"
     os.makedirs(ordner, exist_ok=True)
-    store = GoogleTabelleStore(url, token)
+    store = GoogleTabelleStore(url, token, timeout=120, versuche=4, pause=20)   # Update 33: Google antwortet morgens teils langsam
     for z in lauf(store, ordner, token, os.environ.get("ANTHROPIC_API_KEY") or None, os.environ.get("ANTHROPIC_MODEL") or None,
                   bool(os.environ.get("DRY_RUN"))):
         print(z)
