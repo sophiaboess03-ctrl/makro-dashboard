@@ -754,8 +754,15 @@ def seite(ctx, fred, lade_kurse):
 # ---------------------------------------------------------------------------
 def seite_qualitaet(ctx, fred, lade_kurse):
     ui.seitenkopf("Qualitätskontrolle", "Stimmen alle Zahlen? Passt alles zusammen? Vor jeder Abgabe einmal durchgehen.")
-    reiter = st.tabs(["Integritäts-Check", "Fragen an den Dozenten"])
+    reiter = st.tabs(["Integritäts-Check", "Widerspruchs-Detektor", "Fragen an den Dozenten"])
     with reiter[0]:
         seite(ctx, fred, lade_kurse)
     with reiter[1]:
+        try:
+            import widerspruch as WD
+
+            WD.seite(ctx)
+        except Exception as e:  # noqa: BLE001
+            st.warning(f"Widerspruchs-Detektor nicht verfügbar ({type(e).__name__}: {str(e)[:160]}).", icon=":material/warning:")
+    with reiter[2]:
         fragen_bereich(ctx)
