@@ -42,6 +42,7 @@ SEITEN_BEREICHE = {
     "rebalancing": "Rebalancing-Reports",
     "monitoring": "Monitoring",
     "bericht": "Berichte",
+    "qualitaet": "Qualitätskontrolle",
     "eintragen": "Daten eintragen",
     "termine": "Termine",
     "protokoll": "Protokoll",

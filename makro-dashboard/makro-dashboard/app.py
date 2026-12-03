@@ -47,6 +47,7 @@ import ki
 import sektor_news_seite
 import unternehmen_seite
 import simulation_seite
+import integritaet
 from makro import szenarien as SZ
 from makro.fred import FredFehler, lade_serie
 from storage import GoogleTabelleStore, LocalStore, SpeicherFehler
@@ -496,6 +497,8 @@ seiten = {
         st.Page(lambda: rebalancing.seite_rebalancing(ctx, fred, markt.lade_yahoo, TEAM), title="Rebalancing", icon=M("balance"),
                 url_path="rebalancing"),
         st.Page(_doks(_seite_bericht, "bericht"), title="Berichte", icon=M("description"), url_path="bericht"),
+        st.Page(_doks(lambda: integritaet.seite_qualitaet(ctx, fred, markt.lade_yahoo), "qualitaet"), title="Qualitätskontrolle",
+                icon=M("verified_user"), url_path="qualitaet"),
     ],
     "Team": [
         st.Page(_doks(partial(views.seite_eintragen, ctx), "eintragen"), title="Daten eintragen", icon=M("edit_note"), url_path="eintragen"),
