@@ -652,9 +652,13 @@ Regeln für Beobachtungspunkte:
 - «stufe»: Info, Prüfen oder Handeln. «reaktion»: was wir dann konkret tun bzw. prüfen.
 - 6 bis 12 Beobachtungspunkte, wichtigste zuerst. 4 bis 8 Schwachpunkte, wichtigste zuerst.
 - Knapp formulieren: Beschreibung, Belege, Massnahme, Warum und Reaktion je höchstens 2 Sätze; «betroffen» höchstens 8 Einträge.
+- «bericht»: Zusammenfassung für das Team als gut lesbarer Fliesstext in Markdown (300–450 Wörter), mit vier Zwischentiteln
+  «### Lage», «### Was uns schwächt», «### Worauf wir achten» und «### Empfehlung bis Monatsende». Ganze Sätze, konkrete Zahlen
+  und Titel aus dem Material, keine Aufzählung der Felder oben, kein Fachjargon ohne Erklärung.
 
-Gib das Ergebnis über das Werkzeug «portfolio_analyse» zurück, mit diesem Aufbau:
-{"fazit": "3–5 Sätze",
+Gib das Ergebnis über das Werkzeug «portfolio_analyse» zurück (ohne Text davor oder danach). Steht dir kein Werkzeug zur
+Verfügung, antworte NUR mit JSON in genau diesem Aufbau:
+{"fazit": "3–5 Sätze", "bericht": "### Lage\n… (Fliesstext, 300–450 Wörter)",
  "schwachpunkte": [{"titel": "...", "schwere": "hoch|mittel|tief", "beschreibung": "...", "belege": "Zahlen aus dem Material",
                     "betroffen": ["Ticker oder Sektor"], "massnahme": "Vorschlag"}],
  "beobachten": [{"titel": "kurz", "warum": "...", "groesse": "Schlüssel oder leer", "ticker": "", "sektor": "", "op": "<|>|<=|>=",
@@ -672,6 +676,7 @@ WERKZEUG = {  # Update 34: strukturierte Antwort → immer gültiges JSON
         "type": "object",
         "properties": {
             "fazit": _TXT,
+            "bericht": {"type": "string", "description": "Zusammenfassung als gut lesbarer Fliesstext in Markdown für das Team."},
             "schwachpunkte": {"type": "array", "maxItems": 8, "items": {"type": "object", "properties": {
                 "titel": _TXT, "schwere": {"type": "string", "enum": ["hoch", "mittel", "tief"]}, "beschreibung": _TXT,
                 "belege": _TXT, "betroffen": {"type": "array", "items": _TXT, "maxItems": 8}, "massnahme": _TXT},
@@ -683,7 +688,7 @@ WERKZEUG = {  # Update 34: strukturierte Antwort → immer gültiges JSON
             "staerken": {"type": "array", "items": _TXT, "maxItems": 6},
             "fragen_ans_team": {"type": "array", "items": _TXT, "maxItems": 6},
         },
-        "required": ["fazit", "schwachpunkte", "beobachten"],
+        "required": ["fazit", "bericht", "schwachpunkte", "beobachten"],
     },
 }
 
@@ -754,7 +759,7 @@ def pruefe_antwort(j, mat: dict) -> dict:
         bo.append(dict(titel=s(x.get("titel"), 100), warum=s(x.get("warum"), 600), groesse=g, ticker=t if t in mat["ticker"] else "",
                        sektor=sek if sek in C.SEKTOREN else "", op=op if g else "", wert=w if g else None,
                        stufe=st_ if st_ in STUFEN else "Prüfen", reaktion=s(x.get("reaktion"), 500), notiz=notiz))
-    return dict(fazit=s(j.get("fazit"), 1500), schwachpunkte=sp[:10], beobachten=bo[:15],
+    return dict(fazit=s(j.get("fazit"), 1500), bericht=s(j.get("bericht"), 6000), schwachpunkte=sp[:10], beobachten=bo[:15],
                 staerken=[s(x, 300) for x in (j.get("staerken") or []) if s(x)][:8],
                 fragen=[s(x, 300) for x in (j.get("fragen_ans_team") or []) if s(x)][:8])
 
@@ -890,6 +895,108 @@ def monitoring_tab(ctx, lage: dict, lade_kurse=None):
     kurse = _kurse_fuer(ps, lade_kurse, lage.get("kurse"))
     bestand = (lage.get("b"), lage.get("total")) if lage.get("hat_tx") else None
     punkte_tabelle(ctx, lage.get("fred") or ctx.fred, kurse, bestand, key="mon_ki_pkt")
+
+
+def bericht_text(e: dict, a: dict, k: dict | None, name: str = "") -> str:
+    """Zusammenfassung als Markdown: der Bericht der KI (ab Update 34.2) oder – bei älteren Analysen – aus den Feldern gebaut.
+    Mit Kopf (Portfolio, Datum, Kennzahlen) und Anhang (Schwachpunkte, Beobachtungspunkte, Stärken, Fragen)."""
+    teile = [f"# KI-Analyse: {name or 'Portfolio'}",
+             f"*{_datum(a['zeit'])} (UTC) · {a['person']} · {a['modell']}*"]
+    if k:
+        teile.append(f"**Stand:** {k.get('titel')} Titel · Aktien / Treasuries / Cash {k.get('aktien')} / {k.get('treas')} / "
+                     f"{k.get('cash')} % · Volatilität {_de(k.get('vola'), 1)} % · Beta {_de(k.get('beta'), 2)}")
+    if e.get("fazit"):
+        teile.append(f"> {_txt(e['fazit'])}")
+    if _txt(e.get("bericht")).strip():
+        teile.append(_txt(e["bericht"]).strip())
+    else:
+        sp = e.get("schwachpunkte") or []
+        bo = e.get("beobachten") or []
+        if sp:
+            teile.append("### Was uns schwächt\n" + " ".join(
+                f"**{_txt(x['titel'])}** ({x['schwere']}): {_txt(x['beschreibung'])}" + (f" {_txt(x['massnahme'])}" if x.get("massnahme") else "")
+                for x in sp))
+        if bo:
+            teile.append("### Worauf wir achten\n" + " ".join(f"**{_txt(x['titel'])}**: {_txt(x.get('warum'))}" for x in bo))
+    sp = e.get("schwachpunkte") or []
+    if sp:
+        teile.append("## Anhang: Schwachpunkte\n" + "\n".join(
+            f"- **{_txt(x['titel'])}** ({x['schwere']})" + (f" – betrifft {', '.join(x['betroffen'])}" if x.get("betroffen") else "")
+            + f": {_txt(x['beschreibung'])}" + (f" *Belege:* {_txt(x['belege'])}" if x.get("belege") else "")
+            + (f" → {_txt(x['massnahme'])}" if x.get("massnahme") else "") for x in sp))
+    bo = e.get("beobachten") or []
+    if bo:
+        def regel(x):
+            g = x.get("groesse") or ""
+            if not g:
+                return "von Hand prüfen"
+            return f"{GROESSEN.get(g, (g,))[0]}{(' ' + x['ticker']) if x.get('ticker') else ''}{(' ' + x['sektor']) if x.get('sektor') else ''} {x.get('op') or ''} {x.get('wert')}"
+        teile.append("## Anhang: Beobachtungspunkte\n" + "\n".join(
+            f"- **{_txt(x['titel'])}** ({x.get('stufe') or 'Prüfen'}; Regel: {regel(x)}): {_txt(x.get('warum'))}"
+            + (f" → {_txt(x['reaktion'])}" if x.get("reaktion") else "") for x in bo))
+    if e.get("staerken"):
+        teile.append("## Stärken\n" + "\n".join(f"- {_txt(x)}" for x in e["staerken"]))
+    if e.get("fragen"):
+        teile.append("## Fragen ans Team\n" + "\n".join(f"- {_txt(x)}" for x in e["fragen"]))
+    teile.append("*Die KI bekommt nur die Zahlen der App und kann sich irren – die Punkte sind Vorschläge, entscheiden tut das Team.*")
+    return "\n\n".join(teile)
+
+
+def bericht_pdf(md: str, titel: str) -> bytes:
+    """Markdown-Bericht → PDF im Dashboard-Design (seitenpdf.Sammler)."""
+    import seitenpdf
+
+    s = seitenpdf.Sammler(titel, "KI-Analyse des Portfolios")
+    absatz = []
+
+    def raus():
+        if absatz:
+            s.text(" ".join(absatz))
+            absatz.clear()
+    for z in md.splitlines():
+        t = z.strip()
+        if not t:
+            raus()
+        elif t.startswith("# "):
+            raus()                                       # Titel steht schon im Kopf des PDFs
+        elif t.startswith("## ") or t.startswith("### "):
+            raus()
+            s.h2(t.lstrip("#").strip())
+        elif t.startswith("- "):
+            raus()
+            s.text("– " + t[2:].replace("*", ""))
+        elif t.startswith("> "):
+            raus()
+            s.text(t[2:], fett=True)
+        else:
+            absatz.append(t.replace("*", "") if t.startswith("*") and t.endswith("*") else t)
+    raus()
+    return s.pdf()
+
+
+def _bericht_bereich(e: dict, a: dict, k: dict | None, mat_name: str, key: str):
+    """Zusammenfassung als Text oben in der Analyse, mit Download als PDF und Markdown."""
+    import streamlit as st
+
+    md = bericht_text(e, a, k, mat_name)
+    ohne_kopf = "\n\n".join(md.split("\n\n")[2 if not k else 3:])        # Titel/Datum/Stand stehen schon darüber
+    with st.container(border=True):
+        st.markdown("#### Zusammenfassung")
+        if not _txt(e.get("bericht")).strip():
+            st.caption("Diese Analyse ist älter und hat noch keinen Bericht der KI – die Zusammenfassung ist aus ihren Punkten gebaut. "
+                       "Neue Analysen enthalten einen ausformulierten Bericht.")
+        haupt = ohne_kopf.split("\n\n## Anhang")[0]
+        st.markdown(haupt)
+        datei = f"KI-Analyse_{(mat_name or 'Portfolio').split(' (')[0].replace(' ', '_')}_{_datum(a['zeit'])[:10].replace('.', '-')}"
+        c1, c2, _ = st.columns([1, 1, 2])
+        try:
+            pdf = bericht_pdf(md, f"KI-Analyse – {mat_name.split(' (')[0] if mat_name else 'Portfolio'}")
+            c1.download_button("Als PDF herunterladen", pdf, f"{datei}.pdf", "application/pdf", icon=":material/picture_as_pdf:",
+                               key=f"{key}_pdf", width="stretch")
+        except Exception as ex:  # noqa: BLE001
+            c1.caption(f"PDF nicht möglich ({type(ex).__name__})")
+        c2.download_button("Als Text (Markdown)", md.encode("utf-8"), f"{datei}.md", "text/markdown", icon=":material/description:",
+                           key=f"{key}_md", width="stretch")
 
 
 def _schwachpunkte(sp: list[dict]):
@@ -1076,8 +1183,7 @@ def bereich_portfolio(ctx, fred: dict, lade_kurse, fest: str | None = None):
         if veraltet:
             st.warning("Das Portfolio wurde seit dieser Analyse geändert – «Neu analysieren», damit die Punkte zum aktuellen Stand passen.",
                        icon=":material/update:")
-        if e.get("fazit"):
-            st.info(e["fazit"], icon=":material/psychology:")
+        _bericht_bereich(e, a, k, mat_name=a.get("quelle_name") or namen.get(qid, ""), key=f"kp_ber_{qid}_{i}")
         st.markdown("##### Schwachpunkte")
         _schwachpunkte(e.get("schwachpunkte") or [])
         st.markdown("##### Worauf wir achten müssen – Beobachtungspunkte")

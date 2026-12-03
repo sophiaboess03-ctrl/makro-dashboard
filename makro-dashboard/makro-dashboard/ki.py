@@ -135,15 +135,19 @@ class Budget:
         import time as _time
 
         r, versuche = None, 3
-        for i in range(versuche):                       # Update 31: kurze Wiederholung bei Überlastung/Netzfehlern
+        # Update 34.1: Werkzeug nur angeboten («auto») – manche Modelle (z. B. claude-sonnet-5-5) erlauben kein erzwungenes
+        # Werkzeug (tool_choice «tool»/«any» → HTTP 400). Lehnt das Modell Werkzeuge ganz ab, ohne Werkzeug wiederholen.
+        modus = "auto" if werkzeug else None
+        for i in range(versuche + 1):                   # Update 31: kurze Wiederholung bei Überlastung/Netzfehlern
+            extra = {}
+            if modus == "auto":
+                extra = {"tools": [werkzeug], "tool_choice": {"type": "auto"}}
             try:
                 r = requests.post("https://api.anthropic.com/v1/messages", timeout=timeout,
                                   headers={"x-api-key": self.api_key, "anthropic-version": "2023-06-01",
                                            "content-type": "application/json"},
                                   json={"model": self.modell, "max_tokens": max_tokens, "system": system or SYSTEM,
-                                        "messages": [{"role": "user", "content": prompt}],
-                                        **({"tools": [werkzeug], "tool_choice": {"type": "tool", "name": werkzeug["name"]}}
-                                           if werkzeug else {})})
+                                        "messages": [{"role": "user", "content": prompt}], **extra})
             except requests.Timeout:
                 self.fehler.append(f"{zweck}: keine Antwort innert {timeout} s")
                 return None
@@ -153,6 +157,9 @@ class Budget:
                     continue
                 self.fehler.append(f"{zweck}: {type(e).__name__}")
                 return None
+            if r.status_code == 400 and modus and "tool" in (r.text or "").lower():
+                modus = None                             # ohne Werkzeug nochmals (Antwort dann als Text mit JSON)
+                continue
             if r.status_code in (429, 500, 502, 503, 504, 529) and i + 1 < versuche:
                 try:
                     warte = float(r.headers.get("retry-after") or 0)
