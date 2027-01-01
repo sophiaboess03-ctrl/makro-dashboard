@@ -198,6 +198,11 @@ def seite(ctx, fred: dict, lade_kurse, markt_tab: pd.DataFrame):
             st.plotly_chart(TV._verlaufsgrafik(R, T), width="stretch", config=ui.PLOT_CFG, key="ub_linie")
         with c2:
             st.markdown(f"### Am {R['tage'][-1]:%d.%m.%Y}")
+            import chronik as CH
+
+            e = CH.eintrag(R["tage"][-1], ctx.tabellen.get("notizen"), TV.chronik_datei())
+            st.markdown(f"<div style='margin-bottom:10px'><b>Grund:</b> {html.escape(e['kurz'])} <span class='klein'>({html.escape(CH.BELEG.get(e['beleg'], 'vom Team'))})</span></div>",
+                        unsafe_allow_html=True)
             st.markdown(_bewegung_html(R, T), unsafe_allow_html=True)
         if L:
             n_i = len(L["pflicht"])

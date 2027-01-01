@@ -8,7 +8,9 @@ Ablauf (die KI nur dort, wo eine Regel nicht reicht – siehe ki.py):
  3. Monatsfazit je Sektor nur neu, wenn eine neue Meldung mit Relevanz ab 4 in die Top-Liste kommt (höchstens 1× pro Tag).
  4. Unternehmensdaten (Yahoo, ohne KI) höchstens 1× pro Tag; Firmen-News-Kurzfassung nur bei neuen relevanten Meldungen
     (höchstens 1× pro Tag und Titel); deutsches Profil einmal pro Titel.
- 5. Dateien verschlüsselt in den Ordner des Branches «daten» schreiben (der Workflow committet sie), Verbrauch ins Blatt
+ 5. Tagesverlauf (Update 44, chronik.py): je abgeschlossenem Handelstag ein Text, warum sich das Portfolio bewegt hat, dazu Woche und
+    Monat. Eigenes Modell (ANTHROPIC_MODEL_TEXT, Standard siehe chronik.MODELL), gleicher Monatsdeckel.
+ 6. Dateien verschlüsselt in den Ordner des Branches «daten» schreiben (der Workflow committet sie), Verbrauch ins Blatt
     «ki_verbrauch».
 
   python news_job.py --daten ../../_daten          normaler Lauf
@@ -456,16 +458,29 @@ def lauf(store, ordner: str, token: str, api_key: str | None, modell: str | None
     aufraeumen(ablage)
     n_fz = fazits(ablage, tabellen, budget, info)
     u2 = unternehmen(ablage, titel, tabellen, budget, info)
+    b2 = None
+    try:                                     # darf den Sammel-Lauf nie stoppen
+        import chronik
+
+        b2 = ki.Budget(api_key, os.environ.get("ANTHROPIC_MODEL_TEXT") or chronik.MODELL, budget.deckel, v["usd"] + budget.neu)
+        bew, eigen = N.bewertungen(tabellen.get("news_bewertung")), N.eigene_meldungen(tabellen.get("news_eigen"))
+        heute = pd.Timestamp.now(tz="UTC")
+        mon = sorted({N.monat_von(N.iso(heute)), N.monat_von(N.iso(heute - timedelta(days=12)))})
+        chronik.lauf(ordner, token, tabellen, b2, [x for m in mon for x in N.monatsliste(ablage.monat(m), eigen, bew, m)], info)
+        info += [f"Hinweis KI: {x}" for x in b2.fehler[:3]]
+    except Exception as e:  # noqa: BLE001
+        info.append(f"Tagesverlauf nicht geschrieben: {type(e).__name__}")
     info.append(f"KI: {n_ki} Meldungen bewertet, {n_fz} Monatsfazits, {u2['profile']} Profile, {u2['firmen_news']} Firmen-Kurzfassungen · "
                 f"Yahoo: {u['yahoo']} Titel aktualisiert · Kosten dieses Laufs {budget.neu:.4f} USD")
     info += [f"Hinweis KI: {x}" for x in budget.fehler[:5]]
     info += [f"Hinweis Daten: {x}" for x in sorted(set(ablage.fehler))]
     status = dict(stand=N.iso(None), titel=len(titel), kandidaten=len(kand), ki_bewertet=n_ki, fazits=n_fz,
-                  ki_aktiv=budget.aktiv, ki_grund=budget.grund_inaktiv(), kosten_lauf=round(budget.neu, 5), info=info)
+                  ki_aktiv=budget.aktiv, ki_grund=budget.grund_inaktiv(), kosten_lauf=round(budget.neu + (b2.neu if b2 else 0), 5), info=info)
     ablage.speichern(status)
-    if budget.zeilen() and not trocken:
+    zeilen = budget.zeilen() + (b2.zeilen() if b2 else [])
+    if zeilen and not trocken:
         try:
-            store.anhaengen("ki_verbrauch", budget.zeilen())
+            store.anhaengen("ki_verbrauch", zeilen)
         except Exception as e:  # noqa: BLE001
             info.append(f"Verbrauch nicht protokolliert: {type(e).__name__}")
     return info

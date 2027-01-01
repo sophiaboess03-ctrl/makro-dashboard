@@ -560,7 +560,7 @@ if NUR_LESEN:  # Lesezugriff: keine Eingabeseiten
 # Update 41: neue Seiten + neues Menü. «seiten» oben ist das bisherige Menü und bleibt vollständig erhalten (Ansicht «Bisher»).
 p_entscheid = st.Page(lambda: entscheid.seite(ctx, fred, markt.lade_yahoo), title="Entscheid", icon=M("task_alt"), url_path="entscheid", default=False)
 p_ueberblick = st.Page(lambda: ueberblick.seite(ctx, fred, markt.lade_yahoo, markt_tab), title="Überblick", icon=M("space_dashboard"), url_path="ueberblick", default=NEU)
-p_tage = st.Page(lambda: tagesverlauf.seite(ctx, fred, markt.lade_yahoo), title="Tagesverlauf", icon=M("calendar_month"), url_path="tagesverlauf")
+p_tage = st.Page(lambda: tagesverlauf.seite(ctx, fred, markt.lade_yahoo, secret("anthropic_api_key")), title="Tagesverlauf", icon=M("calendar_month"), url_path="tagesverlauf")
 p_markt = st.Page(lambda: uebersicht.seite_markt(ctx, markt_tab), title="Marktlage", icon=M("public"), url_path="marktlage")
 p_abgaben = st.Page(lambda: uebersicht.seite_abgaben(ctx), title="Checkliste", icon=M("checklist"), url_path="checkliste")
 p_quellen = st.Page(lambda: herkunft.seite(ctx, fred, markt.lade_yahoo), title="Datenquellen & Formeln", icon=M("database"), url_path="datenquellen")

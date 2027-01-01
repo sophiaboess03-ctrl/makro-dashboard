@@ -162,6 +162,8 @@ ZAHLEN = {
     "cashzins": ("Zins auf Cash", "Cash am Tagesende × max(SOFR − 0,5 %, 0) ÷ 360, Gutschrift monatlich", "Qualitätskontrolle vergleicht mit der Dozenten-App", "genaue Gutschrift der Dozenten-App nicht bekannt"),
     "tag": ("Veränderung pro Tag", "Gewinn G = Wert + Stückzins + alle Zu- und Abflüsse der Position. Beitrag am Tag = G(heute) − G(voriger Handelstag)",
             "Rechenprobe: Summe aller Positionen + Cash-Zins muss die Veränderung des Gesamtvermögens ergeben", "Treasuries am letzten Tag oft noch ohne neue Zinskurve"),
+    "chronik": ("Erklärung je Tag", "Die KI bekommt die gerechneten Beiträge, Marktdaten und Schlagzeilen des Tages und schreibt daraus Ursache und Text. Dezember 2026 ist recherchiert. Texte des Teams haben Vorrang",
+                "Quellen nur aus der Trefferliste. «Gut belegt» braucht mindestens zwei Schlagzeilen. Prozentzahlen werden mit dem Material verglichen", "die KI liest Schlagzeilen, nicht ganze Artikel. Zusammenhang ist kein Beweis"),
     "newstag": ("News zum Tag", "Meldung nach 16:00 New York zählt zum nächsten Handelstag. Gezeigt werden Treffer zum Ticker und die Google-Suche für die grössten Beweger",
                 "keine automatische Prüfung", "zeitlicher Zusammenhang, kein Beweis für die Ursache"),
     "bm": ("Benchmark-Rendite", "50 % × Rendite SPY + 50 % × Rendite Treasury-ETF (Standard GOVT), täglich auf 50/50 gesetzt", "Simulationsportfolio zeigt daneben die offizielle Benchmark", "ETF statt Originalindex, darum kleine Abweichungen"),
@@ -218,11 +220,11 @@ ZAHLEN = {
 
 KAP = (["ampel"], ["fred", "yahoo", "werte"])
 SEITEN = {   # url_path → (Zahlen, Quellen)
-    "ueberblick": (["wert", "tag", "bm", "diag", "signal", "ampel", "szenp", "markt", "newstag", "relevanz", "stand"], ["yahoo", "fred", "tx", "taktik", "sektoren", "news", "faelle", "szen", "hist"]),
+    "ueberblick": (["wert", "tag", "chronik", "bm", "diag", "signal", "ampel", "szenp", "markt", "newstag", "relevanz", "stand"], ["yahoo", "fred", "tx", "taktik", "sektoren", "news", "faelle", "szen", "hist"]),
     "entscheid": (["score", "f_value", "f_size", "f_mom", "f_rev", "f_beta", "f_qual", "plan", "diag", "sekziel", "sekidx", "wert", "treasury", "duration"], ["yahoo", "firmen", "fred", "tx", "taktik", "sektoren", "sekindex", "ips", "einst"]),
     "rebalancing": (["plan", "score", "diag", "sekziel", "sekidx", "wert", "treasury", "duration", "marchzins", "as", "risk", "ips"], ["yahoo", "firmen", "fred", "tx", "taktik", "sektoren", "sekindex", "bench", "ips"]),
     "monitoring": (["signal", "wert", "sekziel", "ampel", "risk"], ["yahoo", "faelle", "firmen", "fred", "tx", "ips", "taktik"]),
-    "tagesverlauf": (["tag", "newstag", "wert", "bm", "treasury", "marchzins", "cashzins"], ["yahoo", "hist", "news", "fred", "tx"]),
+    "tagesverlauf": (["tag", "chronik", "newstag", "wert", "bm", "treasury", "marchzins", "cashzins"], ["yahoo", "hist", "news", "fred", "tx"]),
     "simulation": (["wert", "kz", "te", "rb", "korr", "bm", "diag", "check"], ["dozent", "yahoo", "hist", "firmen", "tx", "taktik"]),
     "portfolio": (["wert", "treasury", "marchzins", "cashzins", "kz", "te", "as", "ips", "ki"], ["yahoo", "hist", "fred", "tx", "bench", "ips"]),
     "analyse": (["kz", "te", "var", "rb", "korr", "as", "opt", "risk", "treasury", "duration", "ips"], ["hist", "yahoo", "fred", "analysen", "bench", "szen", "ips"]),

@@ -4,11 +4,13 @@ welche News zeitlich dazu passen.
 Rechnung: Gewinn je Position bis Tag d = Wert + Stückzins + alle Geldflüsse dieser Position (Käufe −, Verkäufe +, Kupons +). Die
 Veränderung eines Tages ist die Differenz zum vorigen Handelstag. Summe aller Positionen + Zins auf Cash = Veränderung des
 Gesamtvermögens wie im Tracker (portfolio.verlauf) – ohne Rest, Käufe und Verkäufe verfälschen nichts.
+Erklärungen (Update 44): ein gespeicherter Text je Tag, Woche und Monat aus chronik.py (Team > KI > Recherche), dazu Kommentare des Teams.
 News: zum Handelstag d gehört, was nach dem Börsenschluss des Vortags bis zum Schluss von d (16:00 New York) erschienen ist.
 """
 from __future__ import annotations
 
 import html
+import json
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -16,6 +18,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import chronik as CH
 import portfolio as P
 from entscheid import zahlen
 from makro import config as C
@@ -117,6 +120,7 @@ def berechne(ctx, fred: dict, lade_kurse) -> dict | None:
             x["name"] = sp.get(t, (x["name"], ""))[0]
             x["sektor"] = x["sektor"] if x["sektor"] in C.SEKTOREN else sp.get(t, ("", "Unbekannt"))[1]
     R["info"] = info
+    R["zins_bis"] = CH.zins_stand(fred)
     R["bench"] = _benchmark(R["tage"])
     return R
 
@@ -326,7 +330,7 @@ def _tagesgrafik(T: pd.DataFrame, tag: pd.Timestamp):
     return f
 
 
-def _verlaufsgrafik(R: dict, T: pd.DataFrame):
+def _verlaufsgrafik(R: dict, T: pd.DataFrame, marken: dict | None = None):
     f = go.Figure()
     x = [R["tage"][0] - pd.offsets.BDay(1)] + list(T.index)
     p = [0.0] + list((R["wert"] / R["kapital"] - 1) * 100)
@@ -334,6 +338,10 @@ def _verlaufsgrafik(R: dict, T: pd.DataFrame):
     if T["bench"].notna().any():
         b = [0.0] + list(((1 + T["bench"].fillna(0) / 100).cumprod() - 1) * 100)
         f.add_scatter(x=x, y=b, name="Benchmark", line=dict(color=GRAU, width=2, dash="dash"), hovertemplate="%{x|%d.%m.}: %{y:+.2f} %<extra>Benchmark</extra>")
+    if marken:                                          # grösste Tage: {Tag: Kurztext}
+        y = (R["wert"] / R["kapital"] - 1) * 100
+        f.add_scatter(x=list(marken), y=[float(y.loc[d]) for d in marken], mode="markers", name="Grösste Tage", text=list(marken.values()),
+                      marker=dict(size=11, color="white", line=dict(color=ORANGE, width=3)), hovertemplate="%{text}<extra></extra>")
     f.update_layout(height=270, margin=dict(l=12, r=26, t=14, b=12), separators=",'", plot_bgcolor="white", paper_bgcolor="white", hovermode="x unified",
                     font=dict(family=ui.SCHRIFT, size=13), yaxis=dict(title="% seit Start", gridcolor="#E8ECF1", zerolinecolor="#9AA7B8"),
                     xaxis=dict(tickformat="%d.%m."), legend=dict(orientation="h", y=1.12, x=0))
@@ -366,8 +374,187 @@ def _termine_am(tag: pd.Timestamp) -> list[str]:
     return [str(x) for x in d["Ereignis"]]
 
 
-def _notiz_schluessel(tag: pd.Timestamp) -> str:
-    return f"tag|{tag:%Y-%m-%d}"
+# ---------------------------------------------------------------------------
+# Chronik: Tage zum Aufklappen mit Erklärung (Update 44)
+# ---------------------------------------------------------------------------
+def chronik_datei() -> dict:
+    """chronik.json aus dem automatischen Lauf (leer, wenn es sie noch nicht gibt)."""
+    try:
+        import sektor_news_seite as SNS
+
+        return SNS.lade(CH.DATEI)[0] or {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _md(t: str) -> str:
+    """Text für Markdown-Überschriften entschärfen."""
+    out = str(t or "").replace("\\", "")
+    for z in "[]*_$:`<>~#":
+        out = out.replace(z, "\\" + z)
+    return out
+
+
+def _farbig(x) -> str:
+    return "–" if x is None or pd.isna(x) else f":{'blue' if x >= 0 else 'orange'}[**{_pct(x)}**]"
+
+
+def _tag_titel(d: pd.Timestamp, r: pd.Series, e: dict) -> str:
+    u = e["ursache"] if e["ursache"] in CH.URSACHEN else "Noch offen"
+    return (f"**{CH.WT[d.weekday()]} {d:%d.%m.}**  \u2002Wir {_farbig(r['pct'])}  \u2002Benchmark {_pct(r['bench'])}  \u2002"
+            f":{CH.URSACHEN[u]}-badge[{u}]  \u2002{_md(e['kurz'])}")
+
+
+def _wer(e: dict) -> str:
+    if e["herkunft"] == "Team":
+        return f"Vom Team geschrieben ({e.get('person')}, {str(e.get('zeit'))[:10]})"
+    b = CH.BELEG.get(e.get("beleg"), "Vermutung")
+    return b + {"KI": " · von der KI aus Schlagzeilen und euren Zahlen geschrieben", "Recherche": " · recherchiert am 01.01.2027"}.get(e["herkunft"], "")
+
+
+def _quellen_html(e: dict) -> str:
+    z = []
+    for q in e.get("quellen") or []:
+        lk, n = str(q.get("link") or ""), html.escape(str(q.get("titel") or "Quelle"))
+        tip = html.escape(str(q.get("schlagzeile") or ""), quote=True)
+        z.append(f"<a href='{html.escape(lk, quote=True)}' target='_blank' title='{tip}'>{n}</a>" if lk.startswith("http") else n)
+    return ", ".join(z)
+
+
+def _bei_uns(R: dict, T: pd.DataFrame, d: pd.Timestamp) -> str:
+    """Gerechneter Satz: woher die Veränderung bei uns kam."""
+    r = T.loc[d]
+    s = f"Aktien {_usd(r['aktien'])}, Treasuries {_usd(r['treasuries'])}. " + _treiber_satz(R, r, d)
+    if R.get("zins_bis") is not None and R["zins_bis"] < d:
+        s += " Der Beitrag der Treasuries ist noch nicht vollständig, die Zinskurve dieses Tages fehlt noch."
+    if pd.notna(r["diff"]):
+        s += f" Damit {ui.de(abs(r['diff']), 2)} Pp. {'besser' if r['diff'] >= 0 else 'schlechter'} als die Benchmark."
+    return s
+
+
+def _beweger_html(R: dict, d: pd.Timestamp, news: list[dict]) -> str:
+    x = R["D"].loc[d]
+    ak = x[[t for t in x.index if R["info"][t]["klasse"] == "Aktie"]].sort_values()
+    z = []
+    for t in [t for t in ak.index[::-1][:3] if ak[t] > 1] + [t for t in ak.index[:3] if ak[t] < -1]:
+        m = next((m for m in news if t in (m.get("ticker") or [])), None)
+        z.append(f"<div class='karte-zeile'><span><b>{html.escape(t)}</b> <span class='klein'>{html.escape(R['info'][t]['name'])}</span></span>"
+                 f"<span style='color:{BLAU if x[t] >= 0 else ORANGE};font-weight:600;white-space:nowrap'>{_usd(x[t])}</span></div>"
+                 + (_news_html([m]) if m else ""))
+    return "".join(z) or "<div class='klein'>Kein Titel mit nennenswertem Beitrag.</div>"
+
+
+def _kommentare_html(k: list[dict]) -> str:
+    return "".join(f"<div style='margin:6px 0'><b>{html.escape(n['person'])}</b> <span class='klein'>{html.escape(n['zeit'][:10])}</span><br>"
+                   f"{html.escape(n['text']).replace(chr(10), '<br>')}</div>" for n in k)
+
+
+def _tag_inhalt(ctx, R: dict, T: pd.DataFrame, d: pd.Timestamp, e: dict, news: list[dict]):
+    key = f"{d:%Y%m%d}"
+    a, b = st.columns([1.55, 1], gap="large")
+    with a:
+        q = _quellen_html(e)
+        st.markdown(f"<div><b>Warum am Markt</b><div style='max-width:70ch'>{html.escape(e['text']).replace(chr(10), '<br>') or 'Für diesen Tag gibt es noch keinen Text.'}</div>"
+                    f"<div class='klein'>{html.escape(_wer(e))}{' · Quellen: ' + q if q else ''}</div></div>", unsafe_allow_html=True)
+        if e.get("fremde_zahlen"):
+            st.caption("Achtung: Der Text enthält Prozentzahlen, die nicht aus dem geprüften Material stammen.")
+        ki_satz = f"<div style='max-width:70ch;margin-top:4px'>{html.escape(e['portfolio'])}</div>" if e.get("portfolio") and e["herkunft"] == "KI" else ""
+        st.markdown(f"<div><b>Was das bei uns bewegt hat</b><div style='max-width:70ch'>{html.escape(_bei_uns(R, T, d))}</div>{ki_satz}</div>", unsafe_allow_html=True)
+        st.markdown(_beweger_html(R, d, news), unsafe_allow_html=True)
+        if st.button("Alle Titel, Sektoren und News zu diesem Tag", key=f"tv_mehr_{key}", icon=":material/arrow_downward:", type="tertiary"):
+            st.session_state["tv_tag"] = d
+            st.session_state["tv_details"] = True
+            st.rerun()
+    with b:
+        st.markdown("**Unsere Einschätzung**")
+        if e["kommentare"]:
+            st.markdown(_kommentare_html(e["kommentare"]), unsafe_allow_html=True)
+        elif ctx.nur_lesen:
+            st.caption("Noch keine Einschätzung.")
+        if ctx.nur_lesen:
+            return
+        with st.form(f"tv_k_{key}", border=False, clear_on_submit=True):
+            txt = st.text_area("Einschätzung ergänzen", height=90, label_visibility="collapsed", placeholder="Stimmt die Erklärung? Was lernen wir daraus?")
+            if st.form_submit_button("Speichern", icon=":material/save:"):
+                if len(txt.strip()) < 5:
+                    st.error("Bitte zuerst etwas eintragen.")
+                else:
+                    ctx.speichern("notizen", [dict(zeit=jetzt(), person=ctx.person, kapitel=CH.schluessel("tag", d), typ="Tag", text=txt.strip())], "Einschätzung gespeichert.")
+        with st.popover("Erklärung ersetzen", icon=":material/edit:"):
+            st.caption("Euer Text ersetzt die Erklärung für alle. Der bisherige Text bleibt gespeichert.")
+            with st.form(f"tv_e_{key}", border=False):
+                arten = list(CH.URSACHEN)
+                u = st.selectbox("Ursache", arten, index=arten.index(e["ursache"]) if e["ursache"] in arten else len(arten) - 1)
+                k = st.text_input("In einem Satz", value=e["kurz"], max_chars=110)
+                t = st.text_area("Erklärung", value=e["text"], height=150)
+                if st.form_submit_button("Für alle speichern", type="primary"):
+                    if len(t.strip()) < 10 or len(k.strip()) < 3:
+                        st.error("Bitte Satz und Erklärung ausfüllen.")
+                    else:
+                        ctx.speichern("notizen", [dict(zeit=jetzt(), person=ctx.person, kapitel=CH.schluessel("tag", d), typ="Erklärung",
+                                                       text=json.dumps(dict(ursache=u, kurz=k.strip(), text=t.strip()), ensure_ascii=False))], "Erklärung ersetzt.")
+            if e["herkunft"] == "Team" and st.button("Zurück zum automatischen Text", key=f"tv_z_{key}"):
+                ctx.speichern("notizen", [dict(zeit=jetzt(), person=ctx.person, kapitel=CH.schluessel("tag", d), typ="Erklärung", text="")], "Automatischer Text gilt wieder.")
+
+
+def _ki_schreiben(ctx, R: dict, T: pd.DataFrame, fred: dict, tage: list, N_: dict, api_key: str):
+    """Fehlende Tage direkt schreiben (statt auf den nächsten automatischen Lauf zu warten)."""
+    import ki
+
+    b, zs, zeilen = ki.app_budget(api_key, CH.MODELL), CH.zins_stand(fred), []
+    with st.spinner("Lese die Schlagzeilen und schreibe die Erklärung …"):
+        for d in tage[-5:]:
+            e = CH.schreibe_tag(b, R, T, d, N_.get(d, []), _makro_am(ctx, d), zs is not None and zs >= d)
+            if e:
+                zeilen.append(dict(zeit=jetzt(), person="KI", kapitel=CH.schluessel("tag", d), typ="KI", text=json.dumps(e, ensure_ascii=False)))
+    ki.app_protokoll(b)
+    if zeilen:
+        ctx.speichern("notizen", zeilen, f"{len(zeilen)} {'Tag' if len(zeilen) == 1 else 'Tage'} erklärt.")
+    else:
+        st.error("Kein Text erhalten: " + ("; ".join(b.fehler) or b.grund_inaktiv() or "die Antwort war nicht brauchbar") + ".")
+
+
+def _monatskarte(ctx, T: pd.DataFrame, m: str, e: dict):
+    with st.container(border=True, key="kt_monat"):
+        a, b = st.columns([1.55, 1], gap="large")
+        t = T[T.index.strftime("%Y-%m") == m]
+        wir = (float((1 + t["pct"] / 100).prod()) - 1) * 100
+        bm = (float((1 + t["bench"].dropna() / 100).prod()) - 1) * 100 if t["bench"].notna().any() else None
+        with a:
+            st.markdown(f"### {C.MONAT_BY_ID[m]['name'] if m in C.MONAT_BY_ID else m}: wir {_pct(wir)}" + (f", Benchmark {_pct(bm)}" if bm is not None else ""))
+            if e["titel"]:
+                st.markdown(f"**{_md(e['titel'])}**")
+            st.markdown(f"<div style='max-width:70ch'>{html.escape(e['text']) or 'Die Zusammenfassung erscheint nach dem nächsten automatischen Lauf.'}</div>"
+                        + (f"<div class='klein' style='margin-top:6px'>{ {'KI': 'Von der KI aus den Tagestexten geschrieben', 'Recherche': 'Recherchiert am 01.01.2027'}.get(e['herkunft'], '')}</div>" if e["text"] else ""),
+                        unsafe_allow_html=True)
+        with b:
+            st.markdown("**Unser Fazit zum Monat**")
+            if e["kommentare"]:
+                st.markdown(_kommentare_html(e["kommentare"]), unsafe_allow_html=True)
+            if not ctx.nur_lesen:
+                with st.form(f"tv_m_{m}", border=False, clear_on_submit=True):
+                    txt = st.text_area("Fazit", height=90, label_visibility="collapsed", placeholder="Was hat funktioniert, was ändern wir?")
+                    if st.form_submit_button("Speichern", icon=":material/save:"):
+                        if len(txt.strip()) < 5:
+                            st.error("Bitte zuerst etwas eintragen.")
+                        else:
+                            ctx.speichern("notizen", [dict(zeit=jetzt(), person=ctx.person, kapitel=f"monat|{m}", typ="Monat", text=txt.strip())], "Fazit gespeichert.")
+
+
+def _tagesliste(ctx, R: dict, T: pd.DataFrame, N_: dict, E: dict, datei: dict, m: str):
+    """Alle Tage eines Monats nach Wochen, neuste zuerst."""
+    tage = [d for d in T.index[::-1] if f"{d:%Y-%m}" == m]
+    nt, letzte = ctx.tabellen.get("notizen"), None
+    for d in tage:
+        mo = d - pd.Timedelta(days=d.weekday())
+        if mo != letzte:
+            letzte = mo
+            w = T[(T.index >= mo) & (T.index < mo + pd.Timedelta(days=7)) & (T.index.strftime("%Y-%m") == m)]
+            wp = (float((1 + w["pct"] / 100).prod()) - 1) * 100
+            st.markdown(f"<div style='margin-top:14px'><b>{w.index[0]:%d.%m.} bis {w.index[-1]:%d.%m.}</b> &nbsp;<span style='color:{BLAU if wp >= 0 else ORANGE};font-weight:600'>{_pct(wp)}</span> "
+                        f"&nbsp;{html.escape(CH.woche(d, nt, datei))}</div>", unsafe_allow_html=True)
+        with st.expander(_tag_titel(d, T.loc[d], E[d]), expanded=d == T.index[-1]):
+            _tag_inhalt(ctx, R, T, d, E[d], sorted(N_.get(d, []), key=lambda x: -x["eff"]["rel"]))
 
 
 def _tag_detail(ctx, R: dict, T: pd.DataFrame, N_: dict, tag: pd.Timestamp):
@@ -442,24 +629,9 @@ def _tag_detail(ctx, R: dict, T: pd.DataFrame, N_: dict, tag: pd.Timestamp):
                                     "Beitrag Pp.": float(v) / (d["wert"] - d["usd"]) * 100, "Kurs %": rendite(t)}
                                    for t, v in x.sort_values(key=abs, ascending=False).items() if abs(v) > 0.005]),
                             {"Beitrag USD": (0, True), "Beitrag Pp.": (3, True), "Kurs %": (2, True)}), hide_index=True, width="stretch")
-    # Erklärung des Teams
-    nt = ctx.tabellen.get("notizen")
-    key = _notiz_schluessel(tag)
-    alt = nt[nt["kapitel"].astype(str) == key].sort_values("zeit") if nt is not None and len(nt) else pd.DataFrame()
-    st.markdown("### Unsere Erklärung")
-    for _, r in alt.iterrows():
-        st.markdown(f"**{html.escape(str(r['person']))}** ({str(r['zeit'])[:10]}): {html.escape(str(r['text']))}")
-    if not ctx.nur_lesen:
-        with st.form(f"tv_notiz_{key}", border=False, clear_on_submit=True):
-            txt = st.text_area("Was hat diesen Tag bewegt?", height=70, placeholder="In ein, zwei Sätzen festhalten, das hilft später beim Report.")
-            if st.form_submit_button("Erklärung speichern", icon=":material/save:"):
-                if len(txt.strip()) < 5:
-                    st.error("Bitte zuerst etwas eintragen.")
-                else:
-                    ctx.speichern("notizen", [dict(zeit=jetzt(), person=ctx.person, kapitel=key, typ="Tag", text=txt.strip())], "Erklärung gespeichert.")
 
 
-def seite(ctx, fred: dict, lade_kurse):
+def seite(ctx, fred: dict, lade_kurse, api_key: str | None = None):
     R = berechne(ctx, fred, lade_kurse)
     if R is None:
         ui.seitenkopf("Portfolio Tag für Tag", "Noch kein Bestand oder keine Kurse. Sobald Käufe gebucht sind, erscheint hier jeder Handelstag.")
@@ -473,11 +645,24 @@ def seite(ctx, fred: dict, lade_kurse):
     except Exception:  # noqa: BLE001
         N_ = {}
     ss = st.session_state
+    datei, nt = chronik_datei(), ctx.tabellen.get("notizen")
+    E = {d: CH.eintrag(d, nt, datei) for d in T.index}
     opt = list(R["tage"][::-1])
     if ss.get("tv_tag") not in opt:
         ss["tv_tag"] = opt[0]
-    c1, c2 = st.columns([1.35, 1], gap="large")
+    monate = list(dict.fromkeys(f"{d:%Y-%m}" for d in opt))
+    m = monate[0]
+    if len(monate) > 1:
+        m = st.segmented_control("Monat", monate, default=monate[0], key="tv_monat", label_visibility="collapsed",
+                                 format_func=lambda x: C.MONAT_BY_ID[x]["name"] if x in C.MONAT_BY_ID else x) or monate[0]
+    _monatskarte(ctx, T, m, CH.monat(m, nt, datei))
+    c1, c2 = st.columns(2, gap="large")
     with c1:
+        st.markdown("### Rendite seit Start")
+        gross = T["usd"].abs().nlargest(5).index.sort_values()
+        st.plotly_chart(_verlaufsgrafik(R, T, {d: f"{d:%d.%m.}: {E[d]['kurz']}" for d in gross}), width="stretch", config=ui.PLOT_CFG, key="tv_linie")
+        st.caption("Die Kreise sind die fünf grössten Tage. Mit der Maus darüber erscheint der Grund.")
+    with c2:
         st.markdown("### Veränderung pro Tag")
         ev = st.plotly_chart(_tagesgrafik(T, ss["tv_tag"]), width="stretch", config=ui.PLOT_CFG, key="tv_balken", on_select="rerun", selection_mode="points")
         try:
@@ -487,22 +672,30 @@ def seite(ctx, fred: dict, lade_kurse):
         if p is not None and ss.get("tv_klick") != p:
             ss["tv_klick"] = p
             ss["tv_tag"] = R["tage"][int(p)]
+            ss["tv_details"] = True
             st.rerun()
-        st.caption("Balken anklicken oder unten einen Tag wählen.")
-    with c2:
-        st.markdown("### Rendite seit Start")
-        st.plotly_chart(_verlaufsgrafik(R, T), width="stretch", config=ui.PLOT_CFG, key="tv_linie")
+        st.caption("Balken anklicken öffnet unten alle Details zu diesem Tag.")
+    a, b = st.columns([3, 1.2], vertical_alignment="bottom")
+    a.markdown("## Tag für Tag: was war der Grund?")
+    fehlt = [d for d in T.index if not E[d]["text"] and CH.abgeschlossen(d)]
+    if fehlt and api_key and not ctx.nur_lesen:
+        if b.button(f"{len(fehlt[-5:])} fehlende {'Erklärung' if len(fehlt[-5:]) == 1 else 'Erklärungen'} schreiben", icon=":material/auto_awesome:", width="stretch",
+                    help="Der automatische Lauf macht das sonst nach US-Börsenschluss (ca. 22:35)."):
+            _ki_schreiben(ctx, R, T, fred, fehlt, N_, api_key)
+    _tagesliste(ctx, R, T, N_, E, datei, m)
+    st.markdown("## Alle Details zu einem Tag")
     tag = st.selectbox("Tag", opt, key="tv_tag", format_func=lambda d: f"{d:%d.%m.%Y} · {_usd(T.loc[d, 'usd'])} · {_pct(T.loc[d, 'pct'])}")
-    with st.container(border=True, key="kt_tag"):
-        _tag_detail(ctx, R, T, N_, tag)
-    st.markdown("### Alle Tage")
+    if st.toggle("Details laden (alle Titel, Sektoren, Google News)", key="tv_details"):
+        with st.container(border=True, key="kt_tag"):
+            _tag_detail(ctx, R, T, N_, tag)
+    st.markdown("### Alle Tage als Tabelle")
     zeilen = []
     for d, r in T.iloc[::-1].iterrows():
         t = r["plus"] if r["usd"] >= 0 else r["minus"]
         nl = sorted(N_.get(d, []), key=lambda m: -m["eff"]["rel"] - (2 if t in (m.get("ticker") or []) else 0))
         zeilen.append({"Tag": f"{d:%d.%m.%Y}", "USD": r["usd"], "Portfolio %": r["pct"], "Benchmark %": r["bench"], "Differenz Pp.": r["diff"],
                        "Aktien USD": r["aktien"], "Treasuries USD": r["treasuries"], "Grösster Treiber": f"{t} ({ui.de(R['D'].loc[d, t], 0, True)})" if t else "",
-                       "Wichtigste gesammelte Meldung": nl[0]["titel"] if nl else ""})
+                       "Ursache": E[d]["ursache"], "Grund": E[d]["kurz"], "Wichtigste gesammelte Meldung": nl[0]["titel"] if nl else ""})
     tab = pd.DataFrame(zeilen)
     zf = {c: (0, True) for c in ("USD", "Aktien USD", "Treasuries USD")} | {c: (2, True) for c in ("Portfolio %", "Benchmark %", "Differenz Pp.")}
     st.dataframe(zahlen(tab, zf), hide_index=True, width="stretch", height=min(38 + 35 * len(tab), 520), column_config={"Wichtigste gesammelte Meldung": st.column_config.TextColumn(width="large")})
