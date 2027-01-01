@@ -57,7 +57,7 @@ def merken(ctx):
         pass
 
 
-def menue(alle: dict, p_entscheid, p_tage, p_markt, p_abgaben, kapitel: list[dict], p_quellen=None) -> dict:
+def menue(alle: dict, p_ueberblick, p_entscheid, p_tage, p_markt, p_abgaben, kapitel: list[dict], p_quellen=None) -> dict:
     """Menü der neuen Ansicht. Jede bisherige Seite kommt genau einmal vor; was keinem Bereich zugeordnet ist, landet in «Verwaltung»."""
     def hole(pfade):
         out = []
@@ -65,7 +65,7 @@ def menue(alle: dict, p_entscheid, p_tage, p_markt, p_abgaben, kapitel: list[dic
             out += [alle[k["id"]] for k in kapitel if k["id"] in alle] if x == "KAPITEL" else [alle[x]] if x in alle else []
         return out
 
-    m = {"": [p_entscheid] + hole(["rebalancing", "monitoring"]),
+    m = {"": [p_ueberblick, p_entscheid] + hole(["rebalancing", "monitoring"]),
          "Portfolio": [p_tage] + hole(BEREICHE["Portfolio"]),
          "Markt & Makro": [p_markt] + hole(BEREICHE["Markt & Makro"]),
          "Abgaben": [p_abgaben] + hole(BEREICHE["Abgaben"]),
@@ -124,6 +124,10 @@ def css_bausteine():
       .tchips b {{font-weight:600; margin-right:4px;}}
       .tkarte {{padding:12px 0; border-top:1px solid #E1E6ED;}} .tkopf {{display:flex; justify-content:space-between; gap:12px; font-size:0.98rem;}}
       .tnews {{padding:7px 0 0; font-size:0.92rem; line-height:1.4;}}
+      .ubz {{display:grid; grid-template-columns:118px minmax(0,1fr); gap:12px; align-items:center; padding:7px 0; border-top:1px solid #E1E6ED; font-size:0.92rem;}}
+      .ubz:first-child {{border-top:0;}}
+      .ubt {{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 22px;}} .ubt .karte-zeile {{align-items:center;}}
+      @media (max-width:800px) {{.ubt {{grid-template-columns:1fr;}}}}
       .szbar {{display:flex; height:18px; border-radius:4px; overflow:hidden;}} .szbar i {{display:block;}}
       .szleg {{display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:14px; margin-top:12px;}}
       .szleg b {{display:block; font-weight:600;}} .szleg b i {{display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:8px;}}

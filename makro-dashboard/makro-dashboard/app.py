@@ -19,6 +19,28 @@ from functools import partial
 import pandas as pd
 import streamlit as st
 
+
+def _module_auffrischen():
+    """Update 43: Nach einem Upload behält Streamlit Cloud alte Module im Speicher (Fehler bis zum «Reboot»). Haben sich Dateien der
+    App geändert, werden die eigenen Module darum einmal neu geladen."""
+    import glob
+    import sys
+
+    ordner = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    stand = {}
+    for f in glob.glob(ordner + "*.py") + glob.glob(ordner + "makro" + os.sep + "*.py"):
+        try:
+            stand[f] = os.stat(f).st_mtime_ns
+        except OSError:
+            pass
+    if getattr(sys, "_makro_stand", None) != stand:
+        for n, m in list(sys.modules.items()):
+            if n != "__main__" and str(getattr(m, "__file__", None) or "") in stand:
+                sys.modules.pop(n, None)
+        sys._makro_stand = stand
+
+
+_module_auffrischen()
 from makro import config as C
 from makro import logic as L
 from makro import ui, views
@@ -53,6 +75,7 @@ import ansicht
 import entscheid
 import tagesverlauf
 import uebersicht
+import ueberblick
 import herkunft
 from makro import szenarien as SZ
 from makro.fred import FredFehler, lade_serie
@@ -535,23 +558,24 @@ seiten = {
 if NUR_LESEN:  # Lesezugriff: keine Eingabeseiten
     seiten["Team"] = [p for p in seiten["Team"] if p.url_path in ("dokumente", "protokoll", "termine")]
 # Update 41: neue Seiten + neues Menü. «seiten» oben ist das bisherige Menü und bleibt vollständig erhalten (Ansicht «Bisher»).
-p_entscheid = st.Page(lambda: entscheid.seite(ctx, fred, markt.lade_yahoo), title="Entscheid", icon=M("task_alt"), url_path="entscheid", default=NEU)
-p_tage = st.Page(lambda: tagesverlauf.seite(ctx, fred, markt.lade_yahoo), title="Überblick & Tagesverlauf", icon=M("calendar_month"), url_path="tagesverlauf")
+p_entscheid = st.Page(lambda: entscheid.seite(ctx, fred, markt.lade_yahoo), title="Entscheid", icon=M("task_alt"), url_path="entscheid", default=False)
+p_ueberblick = st.Page(lambda: ueberblick.seite(ctx, fred, markt.lade_yahoo, markt_tab), title="Überblick", icon=M("space_dashboard"), url_path="ueberblick", default=NEU)
+p_tage = st.Page(lambda: tagesverlauf.seite(ctx, fred, markt.lade_yahoo), title="Tagesverlauf", icon=M("calendar_month"), url_path="tagesverlauf")
 p_markt = st.Page(lambda: uebersicht.seite_markt(ctx, markt_tab), title="Marktlage", icon=M("public"), url_path="marktlage")
 p_abgaben = st.Page(lambda: uebersicht.seite_abgaben(ctx), title="Checkliste", icon=M("checklist"), url_path="checkliste")
 p_quellen = st.Page(lambda: herkunft.seite(ctx, fred, markt.lade_yahoo), title="Datenquellen & Formeln", icon=M("database"), url_path="datenquellen")
 alle_seiten = {p.url_path or "gesamtbild": p for l in seiten.values() for p in l}
 entscheid.SEITEN.clear()
-entscheid.SEITEN.update(alle_seiten, entscheid=p_entscheid, tagesverlauf=p_tage, marktlage=p_markt, checkliste=p_abgaben, datenquellen=p_quellen)
+entscheid.SEITEN.update(alle_seiten, ueberblick=p_ueberblick, entscheid=p_entscheid, tagesverlauf=p_tage, marktlage=p_markt, checkliste=p_abgaben, datenquellen=p_quellen)
 if NEU:
-    menue = ansicht.menue(alle_seiten, p_entscheid, p_tage, p_markt, p_abgaben, C.KAPITEL, p_quellen)
+    menue = ansicht.menue(alle_seiten, p_ueberblick, p_entscheid, p_tage, p_markt, p_abgaben, C.KAPITEL, p_quellen)
     try:
         nav = st.navigation(menue, position="top")
     except TypeError:                                    # Streamlit vor 1.46: Menü links
         nav = st.navigation(menue, expanded=True)
 else:
-    seiten["Überblick"] += [p_entscheid, p_tage, p_markt, p_abgaben, p_quellen]
+    seiten["Überblick"] += [p_ueberblick, p_entscheid, p_tage, p_markt, p_abgaben, p_quellen]
     nav = st.navigation(seiten, expanded=True)
 st.session_state["_hk_yahoo"] = yahoo_zeit
-herkunft.einhaengen(ctx, nav.url_path or ("entscheid" if NEU else "gesamtbild"))
+herkunft.einhaengen(ctx, nav.url_path or ("ueberblick" if NEU else "gesamtbild"))
 nav.run()

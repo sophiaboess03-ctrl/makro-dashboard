@@ -1,4 +1,4 @@
-"""Seite «Überblick & Tagesverlauf» (Update 41): wie sich das Portfolio Tag für Tag verändert hat, welche Titel das verursacht haben und
+"""Seite «Tagesverlauf» (Update 41): wie sich das Portfolio Tag für Tag verändert hat, welche Titel das verursacht haben und
 welche News zeitlich dazu passen.
 
 Rechnung: Gewinn je Position bis Tag d = Wert + Stückzins + alle Geldflüsse dieser Position (Käufe −, Verkäufe +, Kupons +). Die

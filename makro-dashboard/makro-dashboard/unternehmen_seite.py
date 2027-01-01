@@ -264,7 +264,7 @@ def seite_unternehmen(ctx, fred: dict, lade_kurse):
     pos = _position(tab, fred, lade_kurse)
     tr = team_ratings(tab.get("team_rating"))
     th = M.thesen(tab.get("thesen"))
-    faelle = M.lade_faelle(tab.get("faelle"))
+    faelle, _ = M.bereinigt(tab)
     offen = faelle[faelle["status"].isin(M.OFFEN)] if len(faelle) else faelle
     monat = SNS.monat_aktuell()
     grenze = N.iso(N.jetzt_utc() - pd.Timedelta(days=30))

@@ -20,6 +20,12 @@ Fall-Logik (abgleich)
   Tagesbewegung bleiben offen, bis das Team reagiert hat).
 - Puffer gegen Hin und Her: Ein bekanntes Signal gilt erst als verschwunden, wenn der Wert den Puffer hinter der Schwelle liegt.
 
+Update 43 – weniger, dafür konkrete Meldungen
+- Einen Fall und eine Mail gibt es nur noch für Regeln, bei denen wir wirklich etwas tun müssen (MELDE_STANDARD, im Reiter
+  «Schwellen» änderbar). Alle übrigen Signale werden weiter gerechnet und stehen unter «Nur beobachtet».
+- Mit jedem gebuchten Rebalancing werden alle bis dahin offenen Fälle hinfällig (rebal_abschluss). IPS-Verletzungen, die
+  GNADE_TAGE Handelstage danach immer noch bestehen, werden neu gemeldet.
+
 Gespeichert wird nur angehängt (wie überall im Dashboard): Blätter faelle, monitor_log, kontakte, zustaendigkeit,
 watchlist, thesen; Schwellen in «einstellungen» (Schlüssel monitor|…).
 """
@@ -49,6 +55,9 @@ STATUS = ["Neu", "In Prüfung", "Erledigt", "Erloschen"]
 REAKTIONEN = ["Angepasst", "Bewusst nicht angepasst", "Fehlalarm"]
 EBENEN = ["Titel", "Watchlist", "Einhaltung", "IPS-Annahmen", "Makro"]
 # Bereiche ausserhalb der Sektoren gehen an alle Teammitglieder
+REB_REAKTION = "Mit Rebalancing erledigt"
+NUR_BEOBACHTET = "Seit Update 43 nur noch beobachtet"          # Beginn der Begründung bei automatisch geschlossenen Alt-Fällen
+GNADE_TAGE = 2                                                # Handelstage, bis die Dozenten-App das Rebalancing zeigt
 BEREICHE_TEAM = ["Allokation", "Anleihen", "IPS", "Makro"]
 
 FAELLE_SPALTEN = ["zeit", "person", "id", "schluessel", "ebene", "bereich", "ticker", "titel", "text", "stufe", "wert",
@@ -70,6 +79,8 @@ SCHWELLEN = {
     "drift": ("Position seit Kauf relativ gewachsen: Info ab", 50.0, "%", "Titel"),
     "analyst_down": ("Herabstufungen durch Analysten: Prüfen ab", 2.0, "Häuser in 30 Tagen", "Titel"),
     "kursziel_ueber": ("Kurs über dem mittleren Analysten-Kursziel: Prüfen ab", 0.0, "% über dem Kursziel", "Titel"),
+    "schwach_verlust": ("Titel meldet: Verlust seit dem letzten Rebalancing bzw. Kauf ab", -25.0, "%", "Titel"),
+    "schwach_rel": ("… und zugleich schwächer als der Sektor-ETF um mindestens", -15.0, "Pp.", "Titel"),
     "band_nah": ("Frühwarnung: Abstand zur IPS-Grenze höchstens", 1.0, "Pp.", "Einhaltung"),
     "titel_nah": ("Frühwarnung Titel-Maximum: Abstand höchstens", 0.5, "Pp.", "Einhaltung"),
     "taktik_tol": ("Abweichung von der Taktik: Prüfen ab", 2.0, "Pp.", "Einhaltung"),
@@ -79,14 +90,44 @@ SCHWELLEN = {
     "verlust_ips_handeln": ("Rückgang des Portfolios vom Höchststand: Handeln ab", 80.0, "% des tragbaren Verlusts", "Einhaltung"),
     "puffer_kurs": ("Puffer gegen Hin und Her bei Kurs-Signalen", 2.0, "Pp.", "Ablauf"),
     "puffer_pp": ("Puffer gegen Hin und Her bei Gewichten", 0.5, "Pp.", "Ablauf"),
-    "erinnern_pruefen": ("Offene «Prüfen»-Fälle erneut melden nach", 3.0, "Handelstagen", "Ablauf"),
+    "erinnern_pruefen": ("Offene Fälle erneut melden nach", 5.0, "Handelstagen", "Ablauf"),
 }
+
+# Regeln: Schlüssel → Bezeichnung (Auswahl im Reiter «Schwellen»)
+REGELN = {
+    "band": "IPS-Band für Aktien, Treasuries oder Cash verletzt", "rebal": "Abweichung von der Taktik über der Rebalancing-Toleranz des IPS",
+    "sektor_ips": "Sektor über der IPS-Grenze", "titel_max": "Titel über dem IPS-Maximum", "anzahl": "Zu wenige Aktien laut IPS",
+    "duration": "Duration ausserhalb des IPS", "active_share": "Active Share ausserhalb des IPS", "mandat": "Titel nicht im S&P 500",
+    "ausschluss": "Titel laut IPS ausgeschlossen", "cash": "Cash negativ", "korridor": "Taktik selbst verletzt das IPS",
+    "verlust_ips": "Portfolio nähert sich dem tragbaren Verlust", "schwach": "Titel bricht ein, deutlich stärker als sein Sektor",
+    "stop": "Euer Stop erreicht", "kursziel": "Euer Kursziel erreicht", "review": "Euer Termin zur Überprüfung der These",
+    "marke": "Einstiegsmarke der Watchlist erreicht", "trigger": "Euer Ausstiegs-Trigger für einen Sektor ausgelöst",
+    "ki_punkt": "KI-Beobachtungspunkt der Stufe «Handeln» ausgelöst", "sim_abgleich": "Unser Tracker weicht von der Dozenten-App ab",
+    "unbekannt": "Sektor eines Titels fehlt",
+    "verlust": "Verlust seit Kauf", "drawdown": "Rückgang vom Hoch seit Kauf", "rel_schwach": "Schwächer als der Sektor-ETF",
+    "rel_stark": "Stärker als der Sektor-ETF", "sma200": "Unter der 200-Tage-Linie", "death_cross": "50- unter 200-Tage-Linie",
+    "sprung": "Grosse Tagesbewegung", "earnings": "Quartalszahlen stehen an", "drift": "Position stark gewachsen",
+    "analyst_down": "Herabstufungen durch Analysten", "analyst_ziel": "Kurs über dem Analysten-Kursziel",
+    "nah": "Nahe an einer IPS-Grenze", "titel_nah": "Titel nahe am IPS-Maximum", "taktik": "Kleine Abweichung von der Taktik",
+    "sektor_ziel": "Sektor neben dem Ziel", "duration_taktik": "Duration neben der Taktik", "laufzeit": "Laufzeit über 10 Jahre",
+    "te_real": "Realisierter Tracking Error über dem Ziel", "ips_annahme": "Annahme im IPS passt nicht mehr", "makro": "Makro: rote Ampel oder Warnsignal",
+}
+# Nur diese Regeln ergeben einen Fall und eine Mail; alle anderen werden nur beobachtet
+MELDE_STANDARD = ("band", "rebal", "sektor_ips", "titel_max", "anzahl", "duration", "active_share", "mandat", "ausschluss", "cash", "korridor",
+                  "verlust_ips", "schwach", "stop", "kursziel", "review", "marke", "trigger", "ki_punkt", "sim_abgleich", "unbekannt")
+# Muss ein Rebalancing beheben: besteht das Signal danach weiter, wird es neu gemeldet
+PFLICHT = {"band", "rebal", "sektor_ips", "titel_max", "anzahl", "duration", "active_share", "mandat", "ausschluss", "cash", "korridor",
+           "sim_abgleich", "unbekannt"}
+REGELN_SCHLUESSEL = "monitor_regeln"
+STICHTAG_SCHLUESSEL = "monitor_stichtag"
 
 # Was bei welchem Signal zu prüfen ist (steht in Mail und App beim Fall)
 HINWEIS = {
     "sim_abgleich": "Seite «Simulationsportfolio FHGR» → Abgleich: fehlende Buchungen erfassen oder Startkurse übernehmen, "
                     "damit unser Tracker mit denselben Zahlen rechnet.",
     "verlust": "Gilt die Kauf-These noch? Halten, nachkaufen oder verkaufen – Entscheid mit Begründung festhalten.",
+    "schwach": "Der Titel fällt viel stärker als sein Sektor, der Grund liegt also beim Unternehmen. These prüfen und entscheiden: halten, "
+               "reduzieren oder ersetzen (Seite «Entscheid»).",
     "drawdown": "Rückgang einordnen: Markt, Sektor oder titelspezifisch (News, Zahlen)? These prüfen.",
     "rel_schwach": "Titelspezifische Schwäche? News und Gewinnschätzungen prüfen; allenfalls durch einen anderen Titel im Sektor ersetzen.",
     "rel_stark": "Gewinnmitnahme oder Rebalancing auf das Zielgewicht prüfen.",
@@ -185,6 +226,43 @@ def schwellen(einst: pd.DataFrame | None) -> dict:
             if k.startswith("monitor|") and k[8:] in out and _z(r["wert"]) is not None:
                 out[k[8:]] = _z(r["wert"])
     return out
+
+
+def regeln(einst: pd.DataFrame | None) -> set:
+    """Regeln, die einen Fall und eine Mail auslösen (gespeicherte Auswahl des Teams, sonst MELDE_STANDARD)."""
+    if einst is not None and not einst.empty:
+        d = einst[einst["schluessel"].astype(str) == REGELN_SCHLUESSEL].sort_values("zeit", kind="stable")
+        if len(d):
+            try:
+                return {str(x) for x in json.loads(d.iloc[-1]["wert"]) if x in REGELN}
+            except (ValueError, TypeError):
+                pass
+    return set(MELDE_STANDARD)
+
+
+def meldbar(sig: dict, regeln_: set) -> bool:
+    if sig.get("regel") not in regeln_:
+        return False
+    return sig["regel"] != "ki_punkt" or sig.get("stufe") == "Handeln"
+
+
+def letztes_rebalancing(tabellen: dict) -> dict | None:
+    """{zeit, name} des jüngsten gebuchten (nicht rückgängig gemachten) Rebalancings bzw. des von Hand gesetzten Schnitts."""
+    liste = []
+    try:
+        import rebalancing as RB
+
+        for x in RB.letzte_rebalancings(tabellen):
+            if x.get("aktiv"):
+                mn = C.MONAT_BY_ID.get(x.get("monat"), {}).get("name", x.get("monat") or "")
+                liste.append(dict(zeit=str(x["zeit"]), name=f"Rebalancing {mn}".strip()))
+    except Exception:  # noqa: BLE001
+        pass
+    e = tabellen.get("einstellungen")
+    if e is not None and not e.empty:
+        for _, r in e[e["schluessel"].astype(str) == STICHTAG_SCHLUESSEL].iterrows():
+            liste.append(dict(zeit=str(r["zeit"]), name=f"Schnitt von {_txt(r.get('person')) or 'Team'}"))
+    return max(liste, key=lambda x: x["zeit"]) if liste else None
 
 
 def schwellen_verlauf(einst: pd.DataFrame | None) -> pd.DataFrame:
@@ -430,6 +508,41 @@ def signale_titel(aktien: list[dict], kurse: dict, s: dict, bekannt: set, these:
     return out
 
 
+def signale_schwach(aktien: list[dict], kurse: dict, s: dict, bekannt: set, seit=None, datum: pd.Timestamp | None = None) -> list[dict]:
+    """Titel bricht ein UND fällt deutlich stärker als sein Sektor-ETF. Gemessen ab dem letzten Rebalancing (seit), frühestens ab Kauf."""
+    out = []
+    for a in aktien:
+        t, sek = a["ticker"], a.get("sektor") or ""
+        px = _bis(kurse.get(t), datum)
+        kd = pd.Timestamp(a["kaufdatum"]).normalize() if a.get("kaufdatum") is not None and pd.notna(a.get("kaufdatum")) else None
+        ab = max([d for d in (kd, seit) if d is not None], default=None)
+        if px is None or ab is None:
+            continue
+        nach_kauf = seit is None or kd is None or kd >= seit
+        vor = px[px.index <= ab]
+        p0 = a.get("einstandskurs") if nach_kauf and a.get("einstandskurs") else float(vor.iloc[-1]) if len(vor) else None
+        if not p0:
+            continue
+        r = (float(px.iloc[-1]) / p0 - 1) * 100
+        k = f"titel:{t}:schwach:{ab:%Y-%m-%d}"
+        if not _aktiv(r, s["schwach_verlust"], "unten", k, bekannt, s["puffer_kurs"]):
+            continue
+        etf = C.SEKTOR_ETF.get(sek)
+        ex = _bis(kurse.get(etf), datum) if etf else None
+        e0 = ex[ex.index <= ab] if ex is not None else None
+        rel_txt = "Kein Vergleich mit dem Sektor möglich"
+        if e0 is not None and len(e0):
+            re_ = (float(ex.iloc[-1]) / float(e0.iloc[-1]) - 1) * 100
+            if not _aktiv(r - re_, s["schwach_rel"], "unten", k, bekannt, s["puffer_kurs"]):
+                continue
+            rel_txt = f"Sektor-ETF {etf} {de(re_, 1, True)} %, also {de(r - re_, 1, True)} Pp."
+        name = f"{t}" + (f" ({a['name']})" if a.get("name") else "")
+        out.append(_sig(k, "Titel", sek if sek in C.SEKTOREN else "Allokation", f"{name}: {de(r, 1, True)} % seit {ab:%d.%m.%Y}",
+                        f"{rel_txt} (gemeldet ab {de(s['schwach_verlust'], 0)} % und {de(s['schwach_rel'], 0)} Pp. gegenüber dem Sektor).",
+                        "Handeln", "schwach", r, "%", "unten", ticker=t))
+    return out
+
+
 def signale_analysten(aktien: list[dict], analysten: dict | None, kurse: dict, s: dict, bekannt: set) -> list[dict]:
     """Bestand: Herabstufungen in 30 Tagen und Kurs über dem mittleren Kursziel (Daten: Seite «Unternehmen», Yahoo)."""
     import newsdaten as N
@@ -529,7 +642,7 @@ def signale_einhaltung(lage: dict, s: dict, bekannt: set) -> list[dict]:
             d = ist[k_] - soll
             k = f"taktik:abw:{k_}"
             if _aktiv(abs(d), s["taktik_tol"], "oben", k, bekannt, pp):
-                stufe = "Handeln" if abs(d) >= tol_ips - 1e-9 else "Prüfen"
+                stufe = "Handeln" if abs(d) >= tol_ips - (pp if k in bekannt else 0) - 1e-9 else "Prüfen"
                 out.append(_sig(k, "Einhaltung", "Allokation", f"{name}: Ist {de(ist[k_], 3)} % vs. Taktik {de(soll, 3)} %",
                                 f"Abweichung {de(d, 3, True)} Pp. (Prüfen ab ±{de(s['taktik_tol'], 1)} Pp., Rebalancing laut IPS ab "
                                 f"±{de(tol_ips, 1)} Pp.).", stufe, "rebal" if stufe == "Handeln" else "taktik", abs(d), "Pp.", "oben"))
@@ -865,6 +978,8 @@ def alle_signale(lage: dict, s: dict, bekannt: set) -> list[dict]:
     out = []
     out += signale_titel(lage.get("aktien_liste") or [], lage["kurse"], s, bekannt, thesen(lage["tabellen"].get("thesen")),
                          lage.get("earnings"), lage.get("pf_faktor"))
+    reb = letztes_rebalancing(lage["tabellen"])
+    out += signale_schwach(lage.get("aktien_liste") or [], lage["kurse"], s, bekannt, _tag(reb["zeit"]) if reb else None)
     out += signale_analysten(lage.get("aktien_liste") or [], lage.get("analysten"), lage["kurse"], s, bekannt)
     out += signale_watchlist(watchlist(lage["tabellen"].get("watchlist")), lage["kurse"], s, bekannt)
     sim = lage.get("sim")
@@ -904,7 +1019,7 @@ def lade_faelle(df: pd.DataFrame | None) -> pd.DataFrame:
     """Neuster Stand je Fall. Doppelte offene Fälle zum selben Signal (gleichzeitig angelegt) → nur der älteste zählt."""
     if df is None or df.empty:
         return pd.DataFrame(columns=FAELLE_SPALTEN)
-    d = df.sort_values("zeit").drop_duplicates("id", keep="last").copy()
+    d = df.sort_values("zeit", kind="stable").drop_duplicates("id", keep="last").copy()
     d["_offen"] = d["status"].isin(OFFEN)
     doppelt = d[d["_offen"]].sort_values("erstmals").duplicated("schluessel", keep="first")
     d = d.drop(index=doppelt[doppelt].index)
@@ -932,7 +1047,67 @@ def _schwelle_erreicht(sig: dict, ns) -> bool:
     return sig["wert"] <= ns if sig.get("richtung") == "unten" else sig["wert"] >= ns
 
 
-def abgleich(signale: list[dict], faelle: pd.DataFrame, snap: dict | None = None, wer: str = "Monitoring") -> tuple[list[dict], list[tuple]]:
+def _tag(zeit) -> pd.Timestamp | None:
+    """Zeitstempel (UTC) → Kalendertag ohne Zeitzone."""
+    try:
+        t = pd.Timestamp(str(zeit))
+        return (t.tz_convert("UTC").tz_localize(None) if t.tzinfo is not None else t).normalize()
+    except (ValueError, TypeError):
+        return None
+
+
+def rebal_abschluss(faelle: pd.DataFrame, reb: dict | None, wer: str = "Monitoring") -> list[dict]:
+    """Alle Fälle, die vor dem Rebalancing entstanden und noch offen sind, werden damit hinfällig."""
+    if reb is None or faelle is None or not len(faelle):
+        return []
+    z = jetzt()
+    offen = faelle[faelle["status"].isin(OFFEN) & (faelle["erstmals"].astype(str) <= str(reb["zeit"]))]
+    return [_zeile(f, zeit=z, person=wer, status="Erledigt", reaktion=REB_REAKTION, bearbeiter=f.get("bearbeiter") or wer,
+                   begruendung=f"Hinfällig durch «{reb['name']}» vom {_tag(reb['zeit']):%d.%m.%Y}.") for f in offen.to_dict("records")]
+
+
+def umstellung_abschluss(faelle: pd.DataFrame, regeln_: set, wer: str = "Monitoring") -> list[dict]:
+    """Offene Fälle zu Regeln, die nur noch beobachtet werden, schliessen."""
+    if faelle is None or not len(faelle):
+        return []
+    z = jetzt()
+    return [_zeile(f, zeit=z, person=wer, status="Erloschen", signal_aktiv="0",
+                   begruendung=f"{NUR_BEOBACHTET}: «{REGELN.get(f['regel'], f['regel'])}» verlangt für sich allein keine Handlung.")
+            for f in faelle[faelle["status"].isin(OFFEN)].to_dict("records") if not meldbar(f, regeln_)]
+
+
+def bereinigt(tabellen: dict, wer: str = "Monitoring") -> tuple[pd.DataFrame, list[dict]]:
+    """(Fälle nach Rebalancing-Schnitt und Regelauswahl, dazu nötige neue Zeilen). Andere Seiten lesen Fälle nur hierüber."""
+    f = lade_faelle(tabellen.get("faelle"))
+    z1 = rebal_abschluss(f, letztes_rebalancing(tabellen), wer)
+    f = faelle_mischen(f, z1)
+    z2 = umstellung_abschluss(f, regeln(tabellen.get("einstellungen")), wer)
+    return faelle_mischen(f, z2), z1 + z2
+
+
+def verarbeiten(signale: list[dict], tabellen: dict, snap: dict | None = None, wer: str = "Monitoring", heute=None) -> dict:
+    """Ein Lauf: alte Fälle bereinigen, meldbare Signale abgleichen, den Rest als Beobachtung zurückgeben.
+    {zeilen, ereignisse, beobachtet, faelle (bereinigt, noch ohne neue Fälle)}"""
+    f, z0 = bereinigt(tabellen, wer)
+    rg, reb = regeln(tabellen.get("einstellungen")), letztes_rebalancing(tabellen)
+    heute = pd.Timestamp(heute or pd.Timestamp.today()).normalize()
+    frisch = reb is not None and handelstage(_tag(reb["zeit"]), heute) < GNADE_TAGE
+    melden, beob = [], []
+    for x in signale:
+        if not meldbar(x, rg):
+            beob.append(x)
+        elif frisch and x["regel"] in PFLICHT:
+            beob.append(dict(x, text=x["text"] + " Wartet, bis das Rebalancing überall verbucht ist."))
+        else:
+            melden.append(x)
+    wartet = {x["schluessel"] for x in beob}
+    z1, ereig = abgleich(melden, f, snap, wer, frisch=frisch, wartet=wartet)
+    zeilen = list({z["id"]: z for z in z0 + z1}.values())            # je Fall nur der letzte Stand
+    return dict(zeilen=zeilen, ereignisse=ereig, beobachtet=beob, faelle=f)
+
+
+def abgleich(signale: list[dict], faelle: pd.DataFrame, snap: dict | None = None, wer: str = "Monitoring", frisch: bool = False,
+             wartet: set = frozenset()) -> tuple[list[dict], list[tuple]]:
     """Gleicht die aktuellen Signale mit den Fällen ab. Gibt (neue Zeilen fürs Blatt faelle, Ereignisse) zurück.
     Ereignisse: ("neu"|"eskaliert"|"erloschen"|"wieder", Fall-Dict)."""
     zeilen, ereig = [], []
@@ -971,12 +1146,15 @@ def abgleich(signale: list[dict], faelle: pd.DataFrame, snap: dict | None = None
         f = liste[-1]  # jüngster abgeschlossener Fall
         if str(f.get("signal_aktiv")) != "1":
             neuer_fall(sig, f["id"], "wieder")      # Signal war weg und ist zurück
+        elif f["status"] == "Erledigt" and f.get("reaktion") == REB_REAKTION and sig["regel"] in PFLICHT and not frisch:
+            neuer_fall(sig, f["id"], "wieder")      # Rebalancing ist verbucht, die Verletzung besteht trotzdem
+            zeilen.append(_zeile(f, zeit=zeit, person=wer, signal_aktiv="0"))
         elif f["status"] == "Erledigt" and (RANG[sig["stufe"]] > RANG.get(f["stufe"], 0) or _schwelle_erreicht(sig, f.get("neue_schwelle"))):
             neuer_fall(sig, f["id"], "eskaliert")   # schärfer als beim Abschluss oder neue Schwelle erreicht
             zeilen.append(_zeile(f, zeit=zeit, person=wer, signal_aktiv="0"))
     # verschwundene Signale
     for key, liste in nach.items():
-        if key in aktuell:
+        if key in aktuell or key in wartet:
             continue
         for f in liste:
             if f["status"] in OFFEN:
@@ -1111,17 +1289,16 @@ def mail_tag(person: str, teile: dict, zust: dict, app_url: str | None, datum: s
     inhalt = (f"<p>Hallo {html.escape(person)}, hier der Exception Report für deine Bereiche (Sektoren als Haupt- oder "
               f"Backup-Person, dazu Allokation, Anleihen, IPS und Makro).</p>"
               + _abschnitt("Neu seit dem letzten Report", _sortiert(teile["neu"]), zust)
-              + _abschnitt("Offen – Stufe Handeln (täglich, bis erledigt)", _sortiert(teile["handeln"]), zust, mit_status=True)
-              + _abschnitt("Offen – Stufe Prüfen (Erinnerung)", _sortiert(teile["erinnerung"]), zust, mit_status=True)
+              + _abschnitt("Noch offen (Erinnerung)", _sortiert(teile["erinnerung"]), zust, mit_status=True)
               + _abschnitt("Von selbst erloschen", _sortiert(teile["erloschen"]), zust)
               + _news_abschnitt(teile.get("news") or []))
     if teile.get("weitere"):
         inhalt += f"<p style='color:#556070'>Weitere offene Fälle im Team (andere Sektoren): {teile['weitere']}.</p>"
-    betreff = f"Exception Report {datum}: {n_neu} neu, {len(teile['handeln'])} offen Handeln" + (
+    betreff = f"Exception Report {datum}: {n_neu} neu" + (f", {len(teile['erinnerung'])} weiter offen" if teile["erinnerung"] else "") + (
         f" · {len(teile['news'])} wichtige Sektor-News" if teile.get("news") else "")
     return betreff, _rahmen(f"Exception Report – {datum}", "#14325C", inhalt, app_url,
-                            "Täglicher Exception Report aus dem Monitoring (Mo–Fr ca. 7:00). Info-Fälle werden nur beim ersten "
-                            "Auftreten und im Wochenreport gemeldet.")
+                            "Exception Report aus dem Monitoring. Er kommt nur, wenn es etwas zu entscheiden gibt. Kursbewegungen "
+                            "ohne Handlungsbedarf stehen im Dashboard unter Monitoring → «Nur beobachtet».")
 
 
 def _news_abschnitt(news: list[dict]) -> str:
@@ -1140,7 +1317,9 @@ def _news_abschnitt(news: list[dict]) -> str:
 
 
 def mail_woche(person: str, offen: list[dict], erledigt: list[dict], neu_n: int, zust: dict, app_url: str | None,
-               datum: str) -> tuple[str, str]:
+               datum: str, news: list[dict] | None = None) -> tuple[str, str]:
+    reb_n = sum(1 for f in erledigt if f.get("reaktion") == REB_REAKTION)
+    erledigt = [f for f in erledigt if f.get("reaktion") != REB_REAKTION and not str(f.get("begruendung")).startswith(NUR_BEOBACHTET)]
     zeilen = "".join(
         f"<tr><td style='padding:3px 8px'>{_e(f['stufe'])}</td><td style='padding:3px 8px'>{_e(f['titel'])}</td>"
         f"<td style='padding:3px 8px'>{_e(f.get('reaktion') or f['status'])}</td><td style='padding:3px 8px'>"
@@ -1150,7 +1329,8 @@ def mail_woche(person: str, offen: list[dict], erledigt: list[dict], neu_n: int,
            "<th align='left' style='padding:3px 8px'>Reaktion</th><th align='left' style='padding:3px 8px'>Begründung</th>"
            "<th align='left' style='padding:3px 8px'>Von</th></tr>" + zeilen + "</table>") if erledigt else ""
     inhalt = (f"<p>Hallo {html.escape(person)}, die Woche im Monitoring: {neu_n} neue Fälle, {len(erledigt)} abgeschlossen, "
-              f"{len(offen)} noch offen.</p>" + _abschnitt("Noch offen", _sortiert(offen), zust, mit_status=True) + tab)
+              f"{len(offen)} noch offen." + (f" {reb_n} ältere Fälle sind mit dem Rebalancing hinfällig geworden." if reb_n else "") + "</p>"
+              + _abschnitt("Noch offen", _sortiert(offen), zust, mit_status=True) + tab + _news_abschnitt(news or []))
     return (f"Monitoring Wochenreport {datum}: {len(offen)} offen, {len(erledigt)} abgeschlossen",
             _rahmen(f"Monitoring – Wochenreport {datum}", "#14325C", inhalt, app_url,
                     "Wochenübersicht für das ganze Team (Samstag ca. 7:00, nach dem US-Börsenschluss vom Freitag)."))
@@ -1168,7 +1348,7 @@ def mail_start(person: str, faelle: list[dict], zust: dict, app_url: str | None)
 # Probelauf: welche Fälle wären in den letzten Monaten entstanden?
 # ---------------------------------------------------------------------------
 def probelauf(ticker: list[str], kurse: dict, sektoren: dict, s: dict, fred: dict, sek_alloc: dict, zust: dict,
-              tage: int = 63) -> dict:
+              tage: int = 63, regeln_: set | None = None) -> dict:
     """Simuliert die Titel-Signale und Sektor-Trigger Tag für Tag über die letzten «tage» Handelstage.
     Annahme: alle Titel am ersten Tag gleich gewichtet gekauft, keine Reaktion des Teams (Fälle schliessen nur von selbst)."""
     import sektoren as SK
@@ -1201,13 +1381,14 @@ def probelauf(ticker: list[str], kurse: dict, sektoren: dict, s: dict, fred: dic
                 werte.append(float(wd.iloc[-1] / w0.iloc[-1]))
         pf = float(np.mean(werte)) * 0.5 + 0.5 if werte else None   # grob: halber Aktienteil, Rest stabil
         sig = signale_titel(aktien, kurse, s, set(offen), pf_faktor=pf, datum=d)
+        sig += signale_schwach(aktien, kurse, s, set(offen), datum=d)
         fred_d = {k: v[v.index <= d] for k, v in fred.items()} if fred else {}
         kurse_d = {k: v[v.index <= d] for k, v in kurse.items()}
         for t in SK.trigger_liste(sek_alloc, fred_d, kurse_d):
             if t["ausgeloest"] and "Datum" not in t["regel"]:
                 sig.append(_sig(f"sektor:{t['sektor']}:trigger:{t['regel']}", "Einhaltung", t["sektor"],
                                 f"{t['sektor']}: Trigger ausgelöst ({t['regel']})", "", "Prüfen", "trigger"))
-        jetzt_ = {x["schluessel"]: x for x in sig}
+        jetzt_ = {x["schluessel"]: x for x in sig if regeln_ is None or meldbar(x, regeln_)}
         for k, x in jetzt_.items():
             if k not in offen:
                 f = dict(x, datum=d)
@@ -1250,7 +1431,7 @@ def probelauf_html(p: dict, person: str, s: dict) -> tuple[str, str]:
             f"<p>Hallo {html.escape(person)}, so viele Fälle wären vom {p['start']:%d.%m.%Y} bis {p['ende']:%d.%m.%Y} entstanden "
             f"({p['n_titel']} Titel, gleich gewichtet; ohne Reaktion des Teams; nur Titel-Signale und Sektor-Trigger):</p>"
             f"<p><b>{n} Fälle</b>, davon {pruef} «Prüfen» – im Schnitt {de(pruef / k, 1)} «Prüfen»-Fälle pro Woche "
-            f"(Ziel etwa 5–10).</p><table style='border-collapse:collapse;font-size:13px'><tr style='background:#EEF0F3'>"
+            f"(gemeldet werden nur Regeln, bei denen etwas zu tun ist).</p><table style='border-collapse:collapse;font-size:13px'><tr style='background:#EEF0F3'>"
             f"<th style='padding:3px 8px'>Woche ab</th>" + "".join(f"<th style='padding:3px 8px'>{x}</th>" for x in STUFEN) +
             f"</tr>{zeilen}</table><h3>Nach Regel</h3><ul>{reg}</ul><p style='color:#6B7685;font-size:11px'>Nur an dich gesendet "
             f"(Probelauf). Schwellen: Verlust {de(s['verlust_pruefen'], 0)} / {de(s['verlust_handeln'], 0)} %, Rückgang vom Hoch "

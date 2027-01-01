@@ -132,7 +132,7 @@ def faelle_je_titel(ctx) -> dict:
     """{Ticker: schärfster offener Monitoring-Fall}"""
     import monitoring as M
 
-    f = M.lade_faelle(ctx.tabellen.get("faelle"))
+    f, _ = M.bereinigt(ctx.tabellen)
     if not len(f):
         return {}
     f = f[f["status"].isin(M.OFFEN) & f["ticker"].astype(str).str.strip().ne("")]

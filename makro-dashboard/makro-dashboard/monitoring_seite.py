@@ -78,25 +78,31 @@ def _datum(z) -> str:
 
 
 def seite_monitoring(ctx, team: list[str], lade_kurse):
-    ui.seitenkopf("Monitoring & Exception Report",
-                  "Welche Titel wir uns ansehen müssen und warum, wo wir ausserhalb von IPS, Taktik oder Sektorallokation liegen – "
-                  "und wie wir darauf reagiert haben. Zuständig sind für Sektoren die Haupt- und Backup-Person, für alles andere "
-                  "das ganze Team. Die Mails kommen automatisch (sofort bei «Handeln», täglich ca. 7:00, Wochenreport Samstag).")
     tab = ctx.tabellen
     s = M.schwellen(tab.get("einstellungen"))
     kont, zust = M.kontakte(tab.get("kontakte")), M.zustaendigkeit(tab.get("zustaendigkeit"))
-    faelle = M.lade_faelle(tab.get("faelle"))
+    faelle, _ = M.bereinigt(tab, ctx.person)
     lage = _lage(ctx, lade_kurse)
     signale = M.alle_signale(lage, s, M.bekannt_aus(faelle))
-    zeilen, ereig = M.abgleich(signale, faelle, lage["snapshot"], wer=ctx.person)
+    V = M.verarbeiten(signale, tab, lage["snapshot"], wer=ctx.person)
+    zeilen, ereig, beob = V["zeilen"], V["ereignisse"], V["beobachtet"]
+    reb = M.letztes_rebalancing(tab)
 
     offen = faelle[faelle["status"].isin(M.OFFEN)] if len(faelle) else faelle
+    n_h = int((offen["stufe"] == "Handeln").sum()) if len(offen) else 0
+    n_p = len(offen) - n_h
+    ui.seitenkopf(f"{n_h} {'Fall braucht' if n_h == 1 else 'Fälle brauchen'} jetzt einen Entscheid" if n_h else
+                  f"{n_p} {'Fall' if n_p == 1 else 'Fälle'} zu prüfen, nichts Dringendes" if n_p else "Keine offenen Fälle",
+                  "Hier steht nur, wo wir etwas entscheiden müssen. Kursbewegungen ohne Handlungsbedarf findet ihr unter «Nur beobachtet». "
+                  "Mit jedem gebuchten Rebalancing beginnt das Monitoring neu, ältere Meldungen sind dann erledigt.",
+                  over=f"Monitoring · {pd.Timestamp.now():%d.%m.%Y}")
     meine = [f for f in offen.to_dict("records") if ctx.person in M.empfaenger(f, kont, zust)] if len(offen) else []
     ui.kopf_kpis([
         ("Offen · Handeln", str(int((offen["stufe"] == "Handeln").sum())) if len(offen) else "0", "sofort reagieren"),
         ("Offen · Prüfen", str(int((offen["stufe"] == "Prüfen").sum())) if len(offen) else "0", "im Team besprechen"),
-        ("Offen · Info", str(int((offen["stufe"] == "Info").sum())) if len(offen) else "0", "zur Kenntnis"),
+        ("Nur beobachtet", str(len(beob)), "keine Mail, kein Auftrag"),
         ("Meine Bereiche", str(len(meine)), f"offene Fälle für {html.escape(ctx.person)}"),
+        ("Neu gestartet", f"{M._tag(reb['zeit']):%d.%m.%Y}" if reb else "noch nie", html.escape(reb["name"]) if reb else "beim nächsten Rebalancing"),
     ])
     neu_n = sum(1 for e in ereig if e[0] in ("neu", "wieder", "eskaliert"))
     weg_n = sum(1 for e in ereig if e[0] == "erloschen")
@@ -107,7 +113,7 @@ def seite_monitoring(ctx, team: list[str], lade_kurse):
         if c2.button("Jetzt übernehmen", icon=":material/sync:", width="stretch", disabled=ctx.nur_lesen):
             ctx.speichern("faelle", zeilen, f"{neu_n} Fälle angelegt bzw. aktualisiert, {weg_n} erloschen.")
     else:
-        c1.caption(f"Fälle sind auf dem neusten Stand ({len(signale)} aktive Signale).")
+        c1.caption("Die Fälle sind auf dem neusten Stand.")
     if c3.button("Neu berechnen", icon=":material/refresh:", width="stretch"):
         st.session_state.pop("mon_lage", None)
         st.rerun()
@@ -116,10 +122,13 @@ def seite_monitoring(ctx, team: list[str], lade_kurse):
     if not kont:
         st.warning("Noch keine E-Mail-Adressen hinterlegt – unter «Zuständigkeit & E-Mails» erfassen, sonst gehen keine Meldungen raus.")
 
-    t1, t2, t3, t6, t4, t5 = st.tabs(["Offene Fälle", "Verlauf & Protokoll", "Kauf-Thesen & Watchlist", "KI-Beobachtungspunkte",
+    t1, t7, t2, t3, t6, t4, t5 = st.tabs([f"Offene Fälle ({len(offen)})", f"Nur beobachtet ({len(beob)})", "Verlauf & Protokoll", "Kauf-Thesen & Watchlist", "KI-Beobachtungspunkte",
                                       "Zuständigkeit & E-Mails", "Schwellen & Probelauf"])
     with t1:
         _offene(ctx, faelle, kont, zust, s)
+        _schnitt(ctx, offen)
+    with t7:
+        _beobachtet(beob)
     with t2:
         _verlauf(ctx, faelle, zust)
     with t3:
@@ -137,6 +146,36 @@ def seite_monitoring(ctx, team: list[str], lade_kurse):
         _schwellen(ctx, s)
         st.divider()
         _probelauf(ctx, s, kont, zust, lade_kurse, lage)
+
+
+def _beobachtet(beob: list[dict]):
+    """Signale ohne Handlungsbedarf: gleiche Rechnung wie bisher, aber ohne Fall und ohne Mail."""
+    st.caption("Diese Signale rechnet das Dashboard weiter, sie lösen aber keinen Fall und keine Mail aus. Nützlich als Vorbereitung fürs nächste "
+               "Rebalancing. Welche Regeln melden, legt ihr im Reiter «Schwellen & Probelauf» fest.")
+    if not beob:
+        st.success("Zurzeit nichts Auffälliges.", icon=":material/check_circle:")
+        return
+    d = pd.DataFrame([{"Art": M.REGELN.get(x["regel"], x["regel"]), "Signal": x["titel"], "Bereich": x["bereich"], "Einordnung": x["text"]} for x in beob])
+    z = d["Art"].value_counts()
+    wahl = st.multiselect("Art", list(z.index), format_func=lambda a: f"{a} ({z[a]})", key="beob_art", placeholder="Alle Arten")
+    d = d[d["Art"].isin(wahl)] if wahl else d
+    st.dataframe(d.sort_values(["Art", "Signal"]), hide_index=True, width="stretch", height=min(38 + 35 * len(d), 560),
+                 column_config={"Signal": st.column_config.TextColumn(width="medium"), "Einordnung": st.column_config.TextColumn(width="large")})
+
+
+def _schnitt(ctx, offen):
+    """Von Hand: alle offenen Fälle für erledigt erklären (z. B. Rebalancing direkt in der Dozenten-App erfasst)."""
+    if ctx.nur_lesen or not len(offen):
+        return
+    with st.expander("Rebalancing ohne Buchung im Dashboard? Alle Meldungen abschliessen", icon=":material/restart_alt:"):
+        st.caption("Bucht ihr das Rebalancing im Dashboard, passiert das automatisch. Danach noch bestehende IPS-Verletzungen werden nach "
+                   f"{M.GNADE_TAGE} Handelstagen neu gemeldet.")
+        ok = st.checkbox(f"Alle {len(offen)} offenen Fälle sind angeschaut und erledigt", key="schnitt_ok")
+        if st.button("Alle abschliessen", key="schnitt", disabled=not ok):
+            z = jetzt()
+            ctx.store.anhaengen("einstellungen", [dict(zeit=z, person=ctx.person, schluessel=M.STICHTAG_SCHLUESSEL, wert="1")])
+            ctx.speichern("faelle", M.rebal_abschluss(offen, dict(zeit=z, name=f"Schnitt von {ctx.person}"), ctx.person),
+                          f"{len(offen)} Fälle abgeschlossen.")
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +481,7 @@ def _schwellen(ctx, s):
     st.markdown("**Schwellen** · Startwerte, änderbar; jede Änderung wird mit Person und Zeit protokolliert. Die Grenzen aus dem IPS "
                 "(Bänder, Duration, Sektorabweichung, Titel-Maximum, Rebalancing-Toleranz, tragbarer Verlust, TE) kommen direkt von "
                 "der Seite «IPS».")
+    _regelwahl(ctx)
     with st.form("schwellen"):
         neu = {}
         for gruppe in ("Titel", "Einhaltung", "Ablauf"):
@@ -467,13 +507,27 @@ def _schwellen(ctx, s):
         st.dataframe(M.schwellen_verlauf(ctx.tabellen.get("einstellungen")), hide_index=True, width="stretch")
 
 
+def _regelwahl(ctx):
+    gilt = M.regeln(ctx.tabellen.get("einstellungen"))
+    st.markdown("**Was meldet?** Nur diese Regeln ergeben einen Fall und eine Mail. Alle anderen stehen unter «Nur beobachtet».")
+    with st.form("regelwahl"):
+        neu = st.multiselect("Regeln, die melden", list(M.REGELN), default=[k for k in M.REGELN if k in gilt], format_func=M.REGELN.get,
+                             label_visibility="collapsed")
+        if st.form_submit_button("Auswahl speichern"):
+            if set(neu) == gilt:
+                st.info("Keine Änderung.")
+            else:
+                ctx.speichern("einstellungen", [dict(zeit=jetzt(), person=ctx.person, schluessel=M.REGELN_SCHLUESSEL, wert=json.dumps(neu))],
+                              f"{len(neu)} Regeln melden.")
+
+
 def _probelauf(ctx, s, kont, zust, lade_kurse, lage):
     import portfolio as P
     import sektoren as SK
 
     st.markdown("**Probelauf** · Wie viele Fälle wären in den letzten drei Monaten entstanden? Gerechnet werden die Titel-Signale "
                 "und die Sektor-Trigger, als wären die Titel vor drei Monaten gleich gewichtet gekauft worden und das Team hätte nie "
-                "reagiert. Ziel: etwa 5–10 «Prüfen»-Fälle pro Woche. Das Ergebnis geht nur an dich.")
+                "reagiert. Gezählt werden nur die Regeln, die melden. Das Ergebnis geht nur an dich.")
     gehalten = [a["ticker"] for a in lage.get("aktien_liste") or []]
     vorschlag = gehalten
     if not vorschlag:
@@ -495,7 +549,8 @@ def _probelauf(ctx, s, kont, zust, lade_kurse, lage):
             kurse, fehlt, _ = lade_kurse(tuple(sorted(set(ticker) | set(C.SEKTOR_ETF.values()) | {"DX-Y.NYB"})))
             sek = {t: P.ticker_info(t).get("sektor", "") for t in ticker}
             sa = SK.lade_allokation(ctx.tabellen.get("sektor_allokation"))["sektoren"]
-            st.session_state["probe"] = (M.probelauf([t for t in ticker if t in kurse], kurse, sek, s, ctx.fred, sa, zust), fehlt)
+            st.session_state["probe"] = (M.probelauf([t for t in ticker if t in kurse], kurse, sek, s, ctx.fred, sa, zust,
+                                                         regeln_=M.regeln(ctx.tabellen.get("einstellungen"))), fehlt)
     if "probe" not in st.session_state:
         return
     p, fehlt = st.session_state["probe"]
@@ -509,9 +564,9 @@ def _probelauf(ctx, s, kont, zust, lade_kurse, lage):
     n_p = int(df["stufe"].eq("Prüfen").sum()) if len(df) else 0
     ui.kopf_kpis([
         ("Fälle gesamt", str(len(df)), f"{p['start']:%d.%m.} – {p['ende']:%d.%m.%Y} · {p['n_titel']} Titel"),
-        ("«Prüfen» pro Woche", M.de(n_p / k, 1), "Ziel etwa 5–10"),
+        ("«Prüfen» pro Woche", M.de(n_p / k, 1), "im Team besprechen"),
         ("«Handeln» gesamt", str(int(df["stufe"].eq("Handeln").sum())) if len(df) else "0", "sofort-Mails"),
-        ("«Info» gesamt", str(int(df["stufe"].eq("Info").sum())) if len(df) else "0", "nur Tages- und Wochenreport"),
+        ("«Info» gesamt", str(int(df["stufe"].eq("Info").sum())) if len(df) else "0", "zur Kenntnis"),
     ])
     if len(wo):
         fig = go.Figure([go.Bar(name=x, x=wo["woche"], y=wo[x], marker_color=M.STUFE_FARBE[x]) for x in M.STUFEN if x in wo])

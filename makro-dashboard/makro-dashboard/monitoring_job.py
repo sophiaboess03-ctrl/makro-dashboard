@@ -1,8 +1,8 @@
 """Automatischer Monitoring-Lauf (GitHub Actions, Workflow «Monitoring»). Ersetzt die frühere Signal-Warnung.
 
   python monitoring_job.py --sofort   Mo–Fr alle 2 Std. und nach US-Börsenschluss: neue Fälle «Handeln» sofort melden
-  python monitoring_job.py --tag      Mo–Fr ca. 7:00: Exception Report je Person (neue Fälle, offene «Handeln»,
-                                       Erinnerungen «Prüfen», erloschene Fälle)
+  python monitoring_job.py --tag      Mo–Fr ca. 7:00: Exception Report je Person – nur wenn es neue Fälle oder fällige
+                                       Erinnerungen gibt (Update 43)
   python monitoring_job.py --woche    Samstag ca. 7:00: Wochenreport fürs ganze Team
 
 Jeder Lauf gleicht zuerst die Signale mit den Fällen ab (Blatt «faelle») und protokolliert jede Mail (Blatt «monitor_log»).
@@ -131,11 +131,12 @@ def lauf(store, modus: str, api_key: str | None, app_url: str | None, trocken: b
     lage = lage_laden(store, api_key)
     tab = lage["tabellen"]
     s = M.schwellen(tab.get("einstellungen"))
-    faelle = M.lade_faelle(tab.get("faelle"))
+    faelle, _ = M.bereinigt(tab)
     log = M.log_eintraege(tab.get("monitor_log"))
     start = not any(e["lauf"] in ("sofort", "tag", "woche", "start") for e in log)   # noch nie eine echte Meldung
     signale = M.alle_signale(lage, s, M.bekannt_aus(faelle))
-    zeilen, ereig = M.abgleich(signale, faelle, lage["snapshot"])
+    V = M.verarbeiten(signale, tab, lage["snapshot"])
+    zeilen, ereig, faelle = V["zeilen"], V["ereignisse"], V["faelle"]
     if zeilen and not trocken:
         store.anhaengen("faelle", zeilen)
     faelle = M.faelle_mischen(faelle, zeilen)
@@ -145,7 +146,7 @@ def lauf(store, modus: str, api_key: str | None, app_url: str | None, trocken: b
     heute = pd.Timestamp.today().normalize()
     datum = f"{heute:%d.%m.%Y}"
     meldungen = []  # (Lauf, [Personen], Betreff, HTML, [(Fall-ID, Stufe)])
-    info = [f"{len(signale)} aktive Signale, {len(offen)} offene Fälle, Ereignisse: "
+    info = [f"{len(signale)} aktive Signale, davon {len(V['beobachtet'])} nur beobachtet, {len(offen)} offene Fälle, Ereignisse: "
             + ", ".join(f"{k} {sum(1 for e in ereig if e[0] == k)}" for k in ("neu", "wieder", "eskaliert", "erloschen"))]
     info += [f"Hinweis: {x}" for x in lage["fehler"]]
 
@@ -167,7 +168,7 @@ def lauf(store, modus: str, api_key: str | None, app_url: str | None, trocken: b
                 b, h = M.mail_sofort(p, neu, zust, app_url)
                 meldungen.append(("sofort", [p], b, h, [(f["id"], f["stufe"]) for f in neu]))
     elif modus == "tag":
-        im_report = M.gemeldet(log, ("tag", "start"))
+        im_report = M.gemeldet(log, ("tag", "start", "sofort"))
         letzter = max((e["zeit"] for e in log if e["lauf"] in ("tag", "start")), default="")
         try:
             news = wichtige_news(tab, letzter or N_seit_default())
@@ -176,32 +177,35 @@ def lauf(store, modus: str, api_key: str | None, app_url: str | None, trocken: b
             info.append(f"Sektor-News nicht geladen: {type(e).__name__}")
         for p in kont:
             mo = meine(p, offen)
-            teile = dict(neu=[], handeln=[], erinnerung=[], erloschen=[])
+            teile = dict(neu=[], erinnerung=[], erloschen=[])
             for f in mo:
                 erw = im_report.get((f["id"], p), [])
                 erw_rang = max((M.RANG.get(st, 0) for _, st in erw), default=-1)
-                if f["stufe"] == "Handeln":
-                    teile["handeln"].append(f)
-                elif erw_rang < M.RANG[f["stufe"]]:   # noch nie (bzw. noch nie auf dieser Stufe) im Report
+                if erw_rang < M.RANG[f["stufe"]]:   # noch nie (bzw. noch nie auf dieser Stufe) im Report
                     teile["neu"].append(f)
-                elif f["stufe"] == "Prüfen":
+                elif f["stufe"] != "Info":
                     zuletzt = max(z for z, _ in erw)
                     if M.handelstage(pd.Timestamp(zuletzt[:10]), heute) >= int(s["erinnern_pruefen"]):
                         teile["erinnerung"].append(f)
             teile["erloschen"] = [f for f in meine(p, alle) if f["status"] == "Erloschen" and str(f["zeit"]) > letzter
-                                  and (f["id"], p) in M.gemeldet(log, ("tag", "start", "sofort"))]
+                                  and (f["id"], p) in im_report and not str(f.get("begruendung")).startswith(M.NUR_BEOBACHTET)]
             teile["weitere"] = len(offen) - len(mo)
             teile["news"] = [m for m in news if any(p in M.empfaenger(dict(bereich=s_), kont, zust) for s_ in (m.get("sektoren") or ["Makro"]))]
-            if teile["neu"] or teile["handeln"] or teile["erinnerung"] or teile["news"]:
+            if teile["neu"] or teile["erinnerung"]:            # Update 43: News allein lösen keine Mail mehr aus (stehen im Wochenreport)
                 b, h = M.mail_tag(p, teile, zust, app_url, datum)
-                ids = teile["neu"] + teile["handeln"] + teile["erinnerung"]
+                ids = teile["neu"] + teile["erinnerung"]
                 meldungen.append(("tag", [p], b, h, [(f["id"], f["stufe"]) for f in ids]))
     elif modus == "woche":
         seit = (heute - pd.Timedelta(days=7)).strftime("%Y-%m-%d")
         erledigt = [f for f in alle if f["status"] in ("Erledigt", "Erloschen") and str(f["zeit"]) >= seit]
         neu_n = sum(1 for f in alle if str(f["erstmals"]) >= seit)
-        if kont and (offen or erledigt or neu_n):
-            b, h = M.mail_woche("Team", offen, erledigt, neu_n, zust, app_url, datum)
+        try:
+            news = wichtige_news(tab, f"{seit}T00:00:00Z")
+        except Exception as e:  # noqa: BLE001
+            news = []
+            info.append(f"Sektor-News nicht geladen: {type(e).__name__}")
+        if kont and (offen or erledigt or neu_n or news):
+            b, h = M.mail_woche("Team", offen, erledigt, neu_n, zust, app_url, datum, news)
             meldungen.append(("woche", sorted(kont), b, h, [(f["id"], f["stufe"]) for f in offen]))
 
     log_zeilen = []

@@ -615,7 +615,7 @@ def material(ctx, qid: str, fred: dict, lade_kurse) -> dict | None:
     s = M.schwellen(ctx.tabellen.get("einstellungen"))
     z_ = [f"{M.SCHWELLEN[k][0]} {_de(v, 1)} {M.SCHWELLEN[k][2]}" for k, v in s.items() if k in M.SCHWELLEN
           and M.SCHWELLEN[k][3] in ("Titel", "Einhaltung")]
-    faelle = M.lade_faelle(ctx.tabellen.get("faelle"))
+    faelle, _ = M.bereinigt(ctx.tabellen)
     offen = faelle[faelle["status"].isin(M.OFFEN)]["titel"].astype(str).tolist()[:20] if len(faelle) else []
     aktiv = [f"{p['titel']} ({regel_text(p)})" for p in punkte(ctx.tabellen.get(T_PUNKTE))]
     teile.append("## Bereits im Monitoring (nicht doppelt vorschlagen)\n"

@@ -38,6 +38,31 @@ def kapitel_lage(ctx, kap_id: str) -> tuple[str, str, int, int]:
     return "Gemischt", "Prüfen", z[L.ROT], n
 
 
+def szenario_karte(ctx) -> str:
+    farben = {s: C.SZEN_FARBE[s] for s in ctx.szdef}
+    teile = [(ctx.szdef[s], float(ctx.szen.loc[s, "p"]), farben[s]) for s in ctx.szdef]
+    return ("<div class='karte' style='margin-bottom:18px'><div class='karte-titel'>Unsere Szenarien</div><div class='szbar'>"
+                + "".join(f"<i style='width:{p}%;background:{f}'></i>" for _, p, f in teile) + "</div><div class='szleg'>"
+                + "".join(f"<div><b><i style='background:{f}'></i>{html.escape(d['kurz'])} {p:.0f} %</b><span class='klein'>{html.escape(d['name'].split(': ', 1)[-1])}</span></div>"
+                          for d, p, f in teile) + "</div></div>")
+
+
+def markt_karte(markt_tab: pd.DataFrame) -> str:
+    import markt
+
+    namen = ["S&P 500", "Nasdaq Composite", "VIX", "US-Treasury 2 J.", "US-Treasury 10 J.", "Dollar-Index (DXY)", "Brent (USD/bbl)", "Gold (USD/oz)"]
+    z = []
+    for n in namen:
+        r = markt_tab[markt_tab["name"] == n]
+        if len(r) and "kurs" in r and pd.notna(r.iloc[0].get("kurs")):
+            x = r.iloc[0]
+            v = x.get("d1")
+            z.append(f"<div class='karte-zeile'><span>{html.escape(n)}</span><span>{markt._fmt_kurs(n, x['kurs'])} "
+                     f"<span class='klein'>{'–' if v is None or pd.isna(v) else ui.de(v, {'pct': 2, 'bp': 0}.get(x['art'], 1), True)}"
+                     f"{ {'pct': ' %', 'bp': ' bp'}.get(x['art'], '')}</span></span></div>")
+    return ("<div class='karte'>" + ("".join(z) or "<div class='klein'>Keine Kurse geladen.</div>") + "</div>")
+
+
 def seite_markt(ctx, markt_tab: pd.DataFrame):
     haupt = ctx.szen["p"].idxmax()
     lagen = {k["id"]: kapitel_lage(ctx, k["id"]) for k in C.KAPITEL}
@@ -47,12 +72,7 @@ def seite_markt(ctx, markt_tab: pd.DataFrame):
     if fav:
         sub += f" Die Daten stützen {ctx.szdef[fav]['kurz']} am stärksten ({ctx.lage[fav]['erfuellt']} von {ctx.lage[fav]['n']} Indizien)."
     ui.seitenkopf("Angespannt: " + ", ".join(rot) if rot else "Kein Kapitel ist angespannt", sub, over=f"Marktlage USA · {ctx.fred_stand}")
-    farben = {s: C.SZEN_FARBE[s] for s in ctx.szdef}
-    teile = [(ctx.szdef[s], float(ctx.szen.loc[s, "p"]), farben[s]) for s in ctx.szdef]
-    st.markdown("<div class='karte' style='margin-bottom:18px'><div class='karte-titel'>Unsere Szenarien</div><div class='szbar'>"
-                + "".join(f"<i style='width:{p}%;background:{f}'></i>" for _, p, f in teile) + "</div><div class='szleg'>"
-                + "".join(f"<div><b><i style='background:{f}'></i>{html.escape(d['kurz'])} {p:.0f} %</b><span class='klein'>{html.escape(d['name'].split(': ', 1)[-1])}</span></div>"
-                          for d, p, f in teile) + "</div></div>", unsafe_allow_html=True)
+    st.markdown(szenario_karte(ctx), unsafe_allow_html=True)
     c1, c2 = st.columns([2.2, 1], gap="large")
     with c1:
         st.markdown("### Acht Themen auf einen Blick")
@@ -70,19 +90,7 @@ def seite_markt(ctx, markt_tab: pd.DataFrame):
                     link(k["id"], "Öffnen")
     with c2:
         st.markdown("### Märkte heute")
-        import markt
-
-        namen = ["S&P 500", "Nasdaq Composite", "VIX", "US-Treasury 2 J.", "US-Treasury 10 J.", "Dollar-Index (DXY)", "Brent (USD/bbl)", "Gold (USD/oz)"]
-        z = []
-        for n in namen:
-            r = markt_tab[markt_tab["name"] == n]
-            if len(r) and "kurs" in r and pd.notna(r.iloc[0].get("kurs")):
-                x = r.iloc[0]
-                v = x.get("d1")
-                z.append(f"<div class='karte-zeile'><span>{html.escape(n)}</span><span>{markt._fmt_kurs(n, x['kurs'])} "
-                         f"<span class='klein'>{'–' if v is None or pd.isna(v) else ui.de(v, {'pct': 2, 'bp': 0}.get(x['art'], 1), True)}"
-                         f"{ {'pct': ' %', 'bp': ' bp'}.get(x['art'], '')}</span></span></div>")
-        st.markdown("<div class='karte'>" + ("".join(z) or "<div class='klein'>Keine Kurse geladen.</div>") + "</div>", unsafe_allow_html=True)
+        st.markdown(markt_karte(markt_tab), unsafe_allow_html=True)
         link("maerkte", "Alle Märkte", ":material/candlestick_chart:")
         st.markdown("### Wichtige News")
         try:

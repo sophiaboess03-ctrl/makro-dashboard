@@ -209,7 +209,7 @@ ZAHLEN = {
     "firma": ("Kennzahlen je Firma", "direkt von Yahoo. Nettoschulden ÷ EBITDA, FCF ÷ Börsenwert, OCF ÷ Gewinn aus den Abschlüssen gerechnet", "keine zweite Quelle, bei wichtigen Titeln im Geschäftsbericht nachsehen", "Yahoo kann Lücken und Fehler haben"),
     "fscore": ("F-Score (Piotroski)", "9 Ja/Nein-Kriterien, letztes gegen vorletztes Geschäftsjahr, Punkte ÷ prüfbare", "Kriterien einzeln aufklappbar", "bei Finanzfirmen nur teilweise"),
     "relevanz": ("Relevanz der News", "Regel: 1 + Top-Quelle + Anzahl Quellen + Stichwort + eigener Titel, höchstens 5. KI bewertet die wichtigen, eure Bewertung hat Vorrang", "Quelle der Bewertung steht bei jeder Meldung", ""),
-    "signal": ("Signale im Monitoring", "Messwert gegen Schwelle, mit Puffer gegen Hin und Her. Stufen Info, Prüfen, Handeln", "Probelauf über 63 Handelstage", ""),
+    "signal": ("Signale im Monitoring", "Messwert gegen Schwelle, mit Puffer gegen Hin und Her. Einen Fall ergeben nur die Regeln, bei denen ihr handeln müsst. Titel: Verlust seit dem letzten Rebalancing ab 25 % und zugleich 15 Pp. schwächer als der Sektor-ETF (Startwerte, änderbar). Mit jedem Rebalancing sind ältere Fälle erledigt", "Probelauf über 63 Handelstage", ""),
     "pass": ("Widersprüche", "feste Regeln vergleichen Erwartungen, Taktik, Szenarien und Sektoren", "Regeln stehen auf der Seite Qualitätskontrolle", ""),
     "check": ("Qualitätskontrolle", "zweite Rechnung und Vergleich mit der Dozenten-App, mit Toleranz je Prüfung", "ist selbst die Prüfung", ""),
     "stand": ("Stand der Abgaben", "zählt gespeicherte Einträge, die Dozenten-App gilt vor dem Dashboard", "", ""),
@@ -218,6 +218,7 @@ ZAHLEN = {
 
 KAP = (["ampel"], ["fred", "yahoo", "werte"])
 SEITEN = {   # url_path → (Zahlen, Quellen)
+    "ueberblick": (["wert", "tag", "bm", "diag", "signal", "ampel", "szenp", "markt", "newstag", "relevanz", "stand"], ["yahoo", "fred", "tx", "taktik", "sektoren", "news", "faelle", "szen", "hist"]),
     "entscheid": (["score", "f_value", "f_size", "f_mom", "f_rev", "f_beta", "f_qual", "plan", "diag", "sekziel", "sekidx", "wert", "treasury", "duration"], ["yahoo", "firmen", "fred", "tx", "taktik", "sektoren", "sekindex", "ips", "einst"]),
     "rebalancing": (["plan", "score", "diag", "sekziel", "sekidx", "wert", "treasury", "duration", "marchzins", "as", "risk", "ips"], ["yahoo", "firmen", "fred", "tx", "taktik", "sektoren", "sekindex", "bench", "ips"]),
     "monitoring": (["signal", "wert", "sekziel", "ampel", "risk"], ["yahoo", "faelle", "firmen", "fred", "tx", "ips", "taktik"]),

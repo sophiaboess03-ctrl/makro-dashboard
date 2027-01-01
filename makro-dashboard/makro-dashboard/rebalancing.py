@@ -296,7 +296,7 @@ def diagnose(ctx, B: dict, Z: dict, tol: dict) -> list[dict]:
     try:
         import monitoring as M
 
-        f = M.lade_faelle(ctx.tabellen.get("faelle"))
+        f, _ = M.bereinigt(ctx.tabellen)
         f = f[f["status"].isin(M.OFFEN)] if len(f) else f
         for _, r in f.head(15).iterrows():
             add("Monitoring", f"Offener Fall: {r['titel']}", _txt(r.get("stufe")), "", _txt(r.get("text"))[:160],
@@ -1248,8 +1248,19 @@ def _buchen(ctx, B, Z, monat, diag, pl, V, doku, bk, datum, kinfo):
     except Exception as e:  # noqa: BLE001
         st.error(f"Nicht gebucht: {e}")
         return
+    n_alt = 0
+    try:                                     # Update 43: mit dem Rebalancing sind alle bisherigen Monitoring-Meldungen hinfällig
+        import monitoring as M
+
+        alt = M.rebal_abschluss(M.lade_faelle(ctx.tabellen.get("faelle")), dict(zeit=z, name=f"Rebalancing {mn}"), ctx.person)
+        if alt:
+            ctx.store.anhaengen("faelle", alt)
+            n_alt = len(alt)
+    except Exception:  # noqa: BLE001 – holt der nächste automatische Lauf nach
+        pass
     st.session_state.pop("rb_buchung", None)
-    ctx.speichern("transaktionen", rows, f"Rebalancing {mn}: {len(rows)} Trades per {datum:%d.%m.%Y} gebucht, Report «{name}» abgelegt.")
+    ctx.speichern("transaktionen", rows, f"Rebalancing {mn}: {len(rows)} Trades per {datum:%d.%m.%Y} gebucht, Report «{name}» abgelegt."
+                  + (f" {n_alt} bisherige Monitoring-Meldungen sind damit erledigt." if n_alt else ""))
 
 
 def _historie(ctx, letzte: list[dict]):
