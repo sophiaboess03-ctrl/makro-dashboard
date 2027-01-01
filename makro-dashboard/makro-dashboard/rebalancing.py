@@ -107,6 +107,20 @@ def bestand(ctx, fred: dict, lade_kurse, datum: pd.Timestamp | None = None) -> d
                 kapital=kapital, datum=datum, kurse=kurse, tx=tx, pos=pos)
 
 
+def rebalancing_monat(tabellen: dict, jetzt_: pd.Timestamp | None = None) -> dict:
+    """Monat, um den es gerade geht (Update 41): gehandelt wird erst NACH der Taktik-Frist. Darum bleibt ein Monat nach seiner Frist noch
+    10 Tage aktuell, solange für ihn kein Rebalancing gebucht ist; sonst der nächste Monat mit offener Frist."""
+    import taktik as TK
+
+    j = jetzt_ or pd.Timestamp(datetime.now())
+    gebucht = {x.get("monat") for x in letzte_rebalancings(tabellen) if x.get("aktiv")}
+    for m in C.MONATE[1:]:                        # Dezember = Erstkauf, kein Rebalancing
+        f = TK.frist(m)
+        if f <= j < f + pd.Timedelta(days=10) and m["id"] not in gebucht:
+            return m
+    return TK.monat_in_arbeit(j)
+
+
 def duration(tr: pd.DataFrame) -> float | None:
     if tr is None or not len(tr) or not tr["wert"].sum():
         return None
@@ -237,7 +251,7 @@ def diagnose(ctx, B: dict, Z: dict, tol: dict) -> list[dict]:
                     f"Richtung Ziel {_d(ziel_s, 3)} %")
             elif abs(ist_s - ziel_s) > tol["sektor"] + 1e-9:
                 add("Sektoren", f"{s} neben dem Sektorziel", f"{_d(ist_s, 3)} %", f"{_d(ziel_s, 3)} % ± {_d(tol['sektor'], 1)}",
-                    f"Ist − Ziel {_d(ist_s - ziel_s, 3, True)} Pp. (Kursbewegung oder neues Indexgewicht).", "Titel im Sektor pro rata anpassen")
+                    f"Ist − Ziel {_d(ist_s - ziel_s, 3, True)} Pp. (Kursbewegung oder neues Indexgewicht).", "Titel im Sektor anpassen")
             elif abs(ist_s - ziel_s) > 0.5:
                 add("Hinweis", f"{s} knapp neben dem Ziel", f"{_d(ist_s, 3)} %", f"{_d(ziel_s, 3)} %",
                     f"Ist − Ziel {_d(ist_s - ziel_s, 3, True)} Pp. – innerhalb der Toleranz.", "beobachten")
@@ -527,7 +541,13 @@ def plan(ctx, B: dict, Z: dict, methode: str, tol: dict, opt: dict, analyse_eing
                 else:
                     rest_unverteilt += soll
                 continue
-            neu, rest = _verteilen_mit_deckel(werte, soll, tmax_usd)
+            scores = opt.get("scores") or {}
+            if scores:                       # Update 41: im Sektor nach Faktor-Score statt im gleichen Verhältnis
+                import faktoren as FK
+
+                neu, rest = FK.verteile(werte, soll, scores, tmax_usd, float(opt.get("max_anteil", 0.5)))
+            else:
+                neu, rest = _verteilen_mit_deckel(werte, soll, tmax_usd)
             rest_unverteilt += rest
             for t, v in neu.items():
                 ziel_ak[t] = v
@@ -540,6 +560,9 @@ def plan(ctx, B: dict, Z: dict, methode: str, tol: dict, opt: dict, analyse_eing
                         grund(t, kl_grund["aktien"])
                     if not gruende.get(t):
                         grund(t, "Sektor gleicht aus (Summe der Sektoren = 100 %)")
+                    if scores:
+                        grund(t, f"Faktor-Score {scores[t]:.0f} ({'tief' if v < werte[t] else 'hoch'} im Sektor)" if t in scores
+                              else "kein Faktor-Score (Daten fehlen)")
         if rest_unverteilt > 1:
             grund("_info", f"{_d(rest_unverteilt, 0)} USD liessen sich wegen Titel-Maximum bzw. fehlender Titel nicht verteilen – bleiben Cash.")
         # 4) Treasuries pro rata, Duration optional
@@ -802,7 +825,14 @@ def report(ctx, B: dict, Z: dict, monat_id: str, diag: list[dict], pl: dict, V: 
     R.text(f"Gewählt: {METHODEN.get(pl.get('methode'), pl.get('methode'))}. Toleranzen: Anlageklassen ±{_d(tol.get('klasse'), 1)} Pp., "
            f"Sektoren ±{_d(tol.get('sektor'), 1)} Pp. des Aktienteils, Duration ±{_d(tol.get('duration'), 1)} J. · Mindest-Handelsgrösse "
            f"{_d(opt.get('min_trade'), 3)} % des Portfolios · Sektoren ohne Titel: {'grösste Indextitel kaufen' if opt.get('neue_titel', True) else 'nicht auffüllen'}.")
-    R.text(REGELN_TEXT, klein=True)
+    if opt.get("scores"):                    # Update 41
+        R.text(f"Titelauswahl im Sektor: nach Faktor-Score (verkauft wird zuerst der tiefste, gekauft zuerst der höchste), höchstens "
+               f"{_d(float(opt.get('max_anteil', 0.5)) * 100, 0)} % einer Position auf einmal. Gewichte: {opt.get('faktor_text', '')}.")
+    elif pl.get("methode") != "analyse":
+        R.text("Titelauswahl im Sektor: alle Titel im gleichen Verhältnis.")
+    alt_ = "Innerhalb der Sektoren bleiben die Titel im Verhältnis (die Titelauswahl ist ein eigener Entscheid), Gewinner werden nur "
+    neu_ = "Innerhalb der Sektoren entscheidet der Faktor-Score, welcher Titel gehandelt wird, Gewinner werden nur "
+    R.text(REGELN_TEXT.replace(alt_, neu_) if opt.get("scores") else REGELN_TEXT, klein=True)
     for i_ in pl.get("info", []):
         R.text(f"Hinweis: {i_}", klein=True)
     if V:
@@ -910,9 +940,11 @@ def seite_rebalancing(ctx, fred: dict, lade_kurse, team: list[str] | None = None
                   "Begründung. Jede Umsetzung erzeugt einen Report (PDF) unter Dokumente und einen Eintrag im Entscheidungsprotokoll.")
     letzte = letzte_rebalancings(ctx.tabellen)
     mo = [m["id"] for m in C.MONATE]
-    m_std = ctx.alloc.get("monat") if ctx.alloc.get("monat") in mo else TK.monat_in_arbeit()["id"]
+    m_std = rebalancing_monat(ctx.tabellen)["id"]
     c1, c2, c3 = st.columns([1.2, 1.6, 1])
-    monat = c1.selectbox("Für welchen Monat?", mo, index=mo.index(m_std), format_func=lambda i: C.MONAT_BY_ID[i]["name"], key="rb_monat",
+    if ss.get("rb_monat") not in mo:
+        ss["rb_monat"] = m_std
+    monat = c1.selectbox("Für welchen Monat?", mo, format_func=lambda i: C.MONAT_BY_ID[i]["name"], key="rb_monat",
                          help="Ziele = Taktik dieses Monats. Frist Taktik: Januar 04.01. 15:30, Februar 01.02. 15:30 – danach am "
                               "ersten Handelstag zum Eröffnungskurs umsetzen.")
     sq = c2.radio("Sektorziele aus", ["sektorallokation", "taktik"], horizontal=True, key="rb_sq",
@@ -982,7 +1014,9 @@ def seite_rebalancing(ctx, fred: dict, lade_kurse, team: list[str] | None = None
     gs = A.portfolios(ctx.tabellen.get("analysen"))
     opts = list(METHODEN)
     m1, m2, m3 = st.columns([1.8, 1.2, 1.2])
-    methode = m1.radio("Methode", opts, index=opts.index(emp) if emp in opts else 1, key="rb_methode",
+    if ss.get("rb_methode") not in opts:                 # Update 41: von «Entscheid» vorgewählt, sonst die Empfehlung
+        ss["rb_methode"] = emp if emp in opts else opts[1]
+    methode = m1.radio("Methode", opts, key="rb_methode",
                        format_func=lambda x: METHODEN[x] + (" ← empfohlen" if x == emp else ""))
     neue = m2.toggle("Sektoren ohne Titel auffüllen (grösste Indextitel)", value=True, key="rb_neu")
     dur_opt = m3.toggle("Duration auf die Taktik (kurz ↔ lang)", value=True, key="rb_dur")
@@ -997,6 +1031,10 @@ def seite_rebalancing(ctx, fred: dict, lade_kurse, team: list[str] | None = None
                                                  f"{str(gs.set_index('id').loc[i, 'zeit'])[:10]})")
         ein = json.loads(gs.set_index("id").loc[aid, "eingabe"])
     opt = dict(min_trade=min_trade, neue_titel=neue, duration=dur_opt)
+    if methode != "analyse":                 # Update 41: welcher Titel im Sektor – nach Faktor-Score oder im gleichen Verhältnis
+        import entscheid as ENT
+
+        opt.update(ENT.titelwahl(ctx, B, lade_kurse))
     pl = plan(ctx, B, Z, methode, tol, opt, ein)
     df = pl["trades"]
     for i_ in pl["info"]:
@@ -1012,7 +1050,7 @@ def seite_rebalancing(ctx, fred: dict, lade_kurse, team: list[str] | None = None
         "Marchzins USD": df["marchzins"] if "marchzins" in df else 0.0,
         "Grund": df["grund"], "Begründung (optional)": df["begruendung"]})
     ansicht = ansicht.sort_values(["Handeln", "Klasse", "Sektor", "Titel"], ascending=[False, True, True, True])
-    ver = f"{monat}|{methode}|{sq}|{tol}|{opt}|{ss.get('rb_aid', '')}"
+    ver = f"{monat}|{methode}|{sq}|{tol}|{sorted(opt.items(), key=str)}|{ss.get('rb_aid', '')}"
     st.caption("Häkchen «Handeln» entfernen = Trade weglassen. «Ziel Stück/Nominal» ist änderbar (z. B. runde Zahlen). Alles "
                "andere rechnet die App. Kurse in der Vorschau = letzter Schlusskurs bzw. Modellkurs; gebucht wird zum Eröffnungskurs.")
     ed = st.data_editor(ansicht, hide_index=True, width="stretch", key=f"rb_ed_{abs(hash(ver)) % 10**8}",

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import time
 import urllib.parse
 import html
@@ -48,11 +49,22 @@ import sektor_news_seite
 import unternehmen_seite
 import simulation_seite
 import integritaet
+import ansicht
+import entscheid
+import tagesverlauf
+import uebersicht
+import herkunft
 from makro import szenarien as SZ
 from makro.fred import FredFehler, lade_serie
 from storage import GoogleTabelleStore, LocalStore, SpeicherFehler
 
-st.set_page_config(page_title="Makro-Dashboard USA", page_icon=":material/insights:", layout="wide")
+# Update 42: Streamlit Cloud läuft in UTC – Fristen (15:30) und «heute» sind Schweizer Zeit
+os.environ["TZ"] = "Europe/Zurich"
+if hasattr(time, "tzset"):
+    time.tzset()
+
+st.set_page_config(page_title="Makro-Dashboard USA", page_icon=":material/insights:", layout="wide",
+                   initial_sidebar_state=ansicht.seitenleiste())
 ui.css()
 # Update 39: Überzeugungsstufen wie in der Dozenten-App (Schnittstelle «erwartungen.ueberzeugung»: gering 50 / mittel 70 / hoch 90 %);
 # sobald die Schnittstelle geladen ist, gelten deren Werte (dozent_schema.ueberzeugung_anwenden)
@@ -317,6 +329,12 @@ _fw = erwartungen.markt_eintraege(tabellen.get("markt_erwartung")).get("fedwatch
 if _fw is not None:
     anker["fed"] = f"CME FedWatch ({_fw['datum']}): {_fw['wert']} · " + anker.get("fed", "")
 
+# Update 41: neue oder bisherige Ansicht (Menü + Optik), je Person in der Seitenleiste umschaltbar
+NEU = ansicht.ist_neu(tabellen.get("einstellungen"), st.session_state.get("person"))
+ansicht.css_bausteine()
+if NEU:
+    ansicht.css()
+
 # ---------------------------------------------------------------------------
 # Seitenleiste: angemeldete Person, Status, Sicherung
 # ---------------------------------------------------------------------------
@@ -348,6 +366,7 @@ with st.sidebar:
     else:
         ui.status_zeile("Lokaler Testmodus (CSV-Dateien)", ui.FARBE[L.GELB])
     ui.status_zeile(f"FRED {len(fred)}/{len(serien)} Reihen · {fred_zeit}", ui.STAHL)
+    ansicht.schalter(NEU)
     if not NUR_LESEN:
         if st.button("Alles als Excel sichern", icon=":material/backup:", width="stretch"):
             try:
@@ -374,6 +393,7 @@ ctx = views.Ctx(daten=daten, status=status, kombis=kombis, szen=szen, risiken=ri
                 einst=_r["einst"], bond=_r["bond"], sig=_r["sig"], anker=anker, fred=fred, hist=hist,
                 erw_antworten={m["id"]: dozent.antworten_kurz(tabellen.get("erwartungen"), m["id"]) for m in C.MONATE},
                 store=store, nur_lesen=NUR_LESEN, sek_index=_r["sek_index"], kurse=yahoo)
+ansicht.merken(ctx)
 MONAT_ARBEIT = _r["monat_arbeit"]
 try:
     _gk = erwartungen.grinold_kroner_eingaben(ctx)
@@ -462,7 +482,7 @@ def _doks(seite, bereich_id: str):
 
 
 seiten = {
-    "Überblick": [st.Page(_doks(_seite_gesamtbild, "gesamtbild"), title="Gesamtbild", icon=M("dashboard"), url_path="gesamtbild", default=True),
+    "Überblick": [st.Page(_doks(_seite_gesamtbild, "gesamtbild"), title="Gesamtbild", icon=M("dashboard"), url_path="gesamtbild", default=not NEU),
                   st.Page(_doks(lambda: ic.seite_ic(ctx, markt_tab, TEAM), "ic"), title="Investment Committee", icon=M("gavel"), url_path="ic"),
                   st.Page(_doks(_seite_portfolio, "portfolio"), title="Portfolio", icon=M("account_balance_wallet"), url_path="portfolio"),
                   st.Page(_doks(lambda: simulation_seite.seite(ctx, fred, markt.lade_yahoo), "simulation"),
@@ -514,4 +534,24 @@ seiten = {
 }
 if NUR_LESEN:  # Lesezugriff: keine Eingabeseiten
     seiten["Team"] = [p for p in seiten["Team"] if p.url_path in ("dokumente", "protokoll", "termine")]
-st.navigation(seiten, expanded=True).run()
+# Update 41: neue Seiten + neues Menü. «seiten» oben ist das bisherige Menü und bleibt vollständig erhalten (Ansicht «Bisher»).
+p_entscheid = st.Page(lambda: entscheid.seite(ctx, fred, markt.lade_yahoo), title="Entscheid", icon=M("task_alt"), url_path="entscheid", default=NEU)
+p_tage = st.Page(lambda: tagesverlauf.seite(ctx, fred, markt.lade_yahoo), title="Überblick & Tagesverlauf", icon=M("calendar_month"), url_path="tagesverlauf")
+p_markt = st.Page(lambda: uebersicht.seite_markt(ctx, markt_tab), title="Marktlage", icon=M("public"), url_path="marktlage")
+p_abgaben = st.Page(lambda: uebersicht.seite_abgaben(ctx), title="Checkliste", icon=M("checklist"), url_path="checkliste")
+p_quellen = st.Page(lambda: herkunft.seite(ctx, fred, markt.lade_yahoo), title="Datenquellen & Formeln", icon=M("database"), url_path="datenquellen")
+alle_seiten = {p.url_path or "gesamtbild": p for l in seiten.values() for p in l}
+entscheid.SEITEN.clear()
+entscheid.SEITEN.update(alle_seiten, entscheid=p_entscheid, tagesverlauf=p_tage, marktlage=p_markt, checkliste=p_abgaben, datenquellen=p_quellen)
+if NEU:
+    menue = ansicht.menue(alle_seiten, p_entscheid, p_tage, p_markt, p_abgaben, C.KAPITEL, p_quellen)
+    try:
+        nav = st.navigation(menue, position="top")
+    except TypeError:                                    # Streamlit vor 1.46: Menü links
+        nav = st.navigation(menue, expanded=True)
+else:
+    seiten["Überblick"] += [p_entscheid, p_tage, p_markt, p_abgaben, p_quellen]
+    nav = st.navigation(seiten, expanded=True)
+st.session_state["_hk_yahoo"] = yahoo_zeit
+herkunft.einhaengen(ctx, nav.url_path or ("entscheid" if NEU else "gesamtbild"))
+nav.run()
